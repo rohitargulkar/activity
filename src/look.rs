@@ -23,6 +23,8 @@ pub struct Chat {
     pub name: String,
     pub session: String,
     pub busy: bool,
+    /// When its process started: with its number, this names one chat for good.
+    pub created: i64,
 }
 
 #[derive(Default)]
@@ -56,7 +58,7 @@ impl Looker {
         for p in look.all.iter().filter(|p| !self.seen.contains_key(&p.key())).collect::<Vec<_>>() {
             let details = sample::details(p.pid, &mut self.files);
             let mark = if kinds::is_tool(&p.exe) && !has_chat_above(p, &numbers) || kinds::is_trial(&details.path.to_lowercase()) { sample::chat_of(p.pid) } else { None };
-            let is_chat = p.exe.eq_ignore_ascii_case("claude.exe") && details.command.contains("stream-json");
+            let is_chat = kinds::is_chat(&p.exe.to_lowercase(), &details.path.to_lowercase(), &details.command.to_lowercase());
             chat_is_new |= is_chat;
             self.seen.insert(p.key(), is_chat);
             look.new.insert(p.key(), First { details, mark });
@@ -80,7 +82,7 @@ impl Looker {
             .filter_map(|p| {
                 let json = std::fs::read_to_string(folder.join(format!("{}.json", p.pid))).ok()?;
                 let text = |key: &str| words::json_text(&json, key).unwrap_or_default();
-                Some((p.pid, Chat { name: text("name"), session: text("sessionId"), busy: text("status") == "busy" }))
+                Some((p.pid, Chat { name: text("name"), session: text("sessionId"), busy: text("status") == "busy", created: p.created }))
             })
             .collect()
     }

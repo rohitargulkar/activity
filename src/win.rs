@@ -23,6 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, PCWSTR, Result, w};
 
 use crate::gfx::{self, Canvas, Kit};
+use crate::kinds::Safe;
 use crate::model::{What, World};
 use crate::ui::{Command, Hit, Key, Ui, View};
 use crate::look::{Look, Looker};
@@ -82,9 +83,10 @@ fn with<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
 pub fn run(software: bool, hidden: bool, demo: bool) -> Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let _one = CreateMutexW(None, true, w!("Local\\rohit-activity"));
-        // Tests run beside the one that is really in use.
-        if GetLastError() == ERROR_ALREADY_EXISTS && !demo && std::env::var_os("ACTIVITY_HOME").is_none() {
+        // Tests and the made-up PC run beside the one that is really in use, and never in its way.
+        let real = !demo && std::env::var_os("ACTIVITY_HOME").is_none();
+        let _one = if real { CreateMutexW(None, true, w!("Local\\rohit-activity")).ok() } else { None };
+        if real && GetLastError() == ERROR_ALREADY_EXISTS {
             // It is open already: bring that one to the front.
             if !hidden && let Ok(window) = FindWindowW(CLASS, None) {
                 let mut owner = 0;
@@ -385,7 +387,7 @@ fn come(window: HWND) {
 /// with messages at once.
 fn carry_out(window: HWND, command: Option<Command>) {
     let Some(command) = command else { return };
-    if matches!(command, Command::Ask(_) | Command::End(_) | Command::Keep(_)) && with(|a| a.demo) != Some(false) {
+    if matches!(command, Command::Ask(_) | Command::End(..) | Command::Keep(_)) && with(|a| a.demo) != Some(false) {
         return;
     }
     unsafe {
@@ -410,11 +412,12 @@ fn carry_out(window: HWND, command: Option<Command>) {
                     a.stale = true;
                 });
             }
-            Command::End(id) => {
+            Command::End(id, mut keys) => {
                 with(|a| {
-                    let Some(g) = a.world.groups.iter().find(|g| g.id == id) else { return };
+                    if !a.world.groups.iter().any(|g| g.id == id && g.safe != Safe::Never) {
+                        return;
+                    }
                     // The ones that started the others first, so they can't start them again.
-                    let mut keys: Vec<sample::Key> = g.members.iter().map(|m| m.key).collect();
                     keys.sort_by_key(|k| k.1);
                     let result = close::end(&keys);
                     let text = match result.refused {
@@ -590,6 +593,13 @@ unsafe extern "system" fn answer(window: HWND, message: u32, wide: WPARAM, long:
                 carry_out(window, command.flatten());
                 return done;
             }
+            WM_CAPTURECHANGED => {
+                with(|a| {
+                    a.ui.cancel();
+                    a.stale = true;
+                });
+                return done;
+            }
             WM_MOUSEWHEEL => {
                 with(|a| {
                     a.ui.wheel((wide.0 >> 16) as i16 as f32 / 120.0 * 3.0);
@@ -650,7 +660,8 @@ unsafe extern "system" fn answer(window: HWND, message: u32, wide: WPARAM, long:
                     VK_END => Key::Last,
                     VK_RETURN => Key::Enter,
                     VK_ESCAPE => Key::Escape,
-                    VK_BACK | VK_DELETE => Key::Back,
+                    VK_BACK => Key::Back,
+                    VK_DELETE => Key::Delete,
                     VK_F if control => Key::Find,
                     VK_A if control => Key::All,
                     VK_I if control => Key::Info,
@@ -674,8 +685,7 @@ unsafe extern "system" fn answer(window: HWND, message: u32, wide: WPARAM, long:
                 let _ = ShowWindow(window, SW_HIDE);
                 with(|a| {
                     a.canvas = None;
-                    a.ui.to_now();
-                    a.ui.left();
+                    a.ui.hide();
                 });
                 let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
                 return done;

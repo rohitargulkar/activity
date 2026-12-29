@@ -191,7 +191,7 @@ impl World {
             let mut place = kinds::place(p.pid, &seen);
             // What started it has ended already. Then its mark tells which chat it is for.
             if let Some(mark) = first.mark.as_ref().filter(|_| kinds::unsure(p, &first.details, &place)) {
-                place = Place::Work(self.chats.iter().find(|(_, c)| c.session == *mark).map_or(0, |(pid, _)| *pid));
+                place = Place::Work(self.chats.iter().find(|(_, c)| c.session == *mark).map_or((0, 0), |(pid, c)| (*pid, c.created)));
             }
             placed.push((p.key(), place));
         }
@@ -224,7 +224,9 @@ impl World {
         let mut group = Group {
             id: match &place {
                 Place::Known(id) => id.to_string(),
-                Place::Work(chat) => format!("work:{chat}"),
+                Place::Work((0, _)) => "work:0".into(),
+                // With its start: the number alone can go to another chat later.
+                Place::Work((pid, created)) => format!("work:{pid}:{created}"),
                 Place::Other(path) => path.clone(),
             },
             name: app.map(|a| a.name.to_string()).unwrap_or_else(|| kinds::name_of(&root.exe, &details(root))),
@@ -256,7 +258,9 @@ impl World {
                     (n, 0) => format!("{} loaded, none working", words::count(n, "chat")),
                     (n, b) => format!("{} loaded, {b} working", words::count(n, "chat")),
                 };
-                if busy == 0 {
+                // One that doesn't say what it does may be working.
+                let all_known = group.members.iter().filter(|m| m.label.starts_with("Chat")).all(|m| self.chats.contains_key(&m.key.0));
+                if busy == 0 && all_known {
                     group.safe = Safe::Yes;
                     group.why = "No chat is working now. What was said is saved.".into();
                 }
@@ -276,6 +280,10 @@ impl World {
                     group.what = "A part of Windows.".into();
                 }
                 let tool = kinds::is_tool(&root.exe);
+                if let Some(host) = kinds::web_host(&root.exe, &more.command) {
+                    group.name = format!("Web pages in {}", if host.is_empty() { "an app" } else { host.trim_end_matches(".exe") });
+                    group.what = "Pages that another app shows with Windows\u{2019} built-in browser.".into();
+                }
                 if tool {
                     group.what = "A command line or a script.".into();
                 }
@@ -293,7 +301,11 @@ impl World {
         group
     }
 
-    fn describe_work(&self, chat: u32, group: &mut Group) {
+    fn chat(&self, key: Key) -> Option<&Chat> {
+        self.chats.get(&key.0).filter(|c| c.created == key.1 && !c.name.is_empty())
+    }
+
+    fn describe_work(&self, chat: Key, group: &mut Group) {
         let has = |names: &[&str]| group.members.iter().any(|m| names.contains(&m.exe.to_lowercase().as_str()));
         let builds = group.members.iter().filter(|m| m.exe.eq_ignore_ascii_case("rustc.exe")).count();
         // Each build shows twice: the small program that picks a Rust version, and Rust itself.
@@ -304,19 +316,19 @@ impl World {
             "Rust build".into()
         } else if has(&["cl.exe", "link.exe", "csc.exe", "clang-cl.exe"]) {
             "Build".into()
-        } else if group.members.iter().any(|m| m.label == "Desktop Commander") && !has(&["python.exe"]) {
+        } else if group.members.iter().any(|m| m.label == "Desktop Commander") && group.members.iter().all(|m| m.label == "Desktop Commander" || ["cmd.exe", "conhost.exe"].contains(&m.exe.to_lowercase().as_str())) {
             "Desktop Commander".into()
         } else if has(&["node.exe", "python.exe"]) {
             "Scripts and tests".into()
         } else {
             "Commands".into()
         };
-        match self.chats.get(&chat).map(|c| c.name.as_str()).filter(|n| !n.is_empty()) {
+        match self.chat(chat).map(|c| c.name.as_str()) {
             Some(name) => {
                 group.about = format!("For your chat \u{201C}{name}\u{201D}");
                 group.by = format!("Your chat \u{201C}{name}\u{201D}");
             }
-            None if chat == 0 => {
+            None if chat.0 == 0 => {
                 group.about = "Left by a chat that has ended".into();
                 group.by = "A Claude chat that has ended".into();
                 group.why = "The chat that wanted it has ended.".into();
@@ -453,7 +465,11 @@ impl World {
         }
     }
 
-    pub fn add(&mut self, event: Event) {
+    pub fn add(&mut self, mut event: Event) {
+        // Its time is also its name, so no two have the same.
+        while self.events.iter().any(|e| e.at == event.at) {
+            event.at -= 1;
+        }
         let place = self.events.iter().position(|e| e.at > event.at).unwrap_or(self.events.len());
         self.events.insert(place, event);
         if self.events.len() > 60 {
@@ -488,8 +504,8 @@ impl World {
         let newest = || all.iter().filter(|p| !shows(p) && now - p.created < 3 * SECOND && all.iter().any(|c| c.parent == p.pid && c.exe.eq_ignore_ascii_case("conhost.exe") && c.created >= p.created)).max_by_key(|p| p.created);
         let Some(p) = direct.or_else(newest) else { return "A program that has ended".into() };
         match self.known.get(&p.key()).map(|(d, place)| (d, place.clone())) {
-            Some((_, Place::Work(0))) => "A Claude chat that has ended".into(),
-            Some((_, Place::Work(chat))) => match self.chats.get(&chat).map(|c| c.name.as_str()).filter(|n| !n.is_empty()) {
+            Some((_, Place::Work((0, _)))) => "A Claude chat that has ended".into(),
+            Some((_, Place::Work(chat))) => match self.chat(chat).map(|c| c.name.as_str()) {
                 Some(name) => format!("Your chat \u{201C}{name}\u{201D}"),
                 None => "A Claude chat".into(),
             },
@@ -556,7 +572,7 @@ mod tests {
     #[test]
     fn a_mark_finds_the_chat_when_the_starter_is_gone() {
         let (mut w, mut all) = world();
-        w.chats.insert(29664, Chat { name: "Build it".into(), session: "abc".into(), busy: true });
+        w.chats.insert(29664, Chat { name: "Build it".into(), session: "abc".into(), busy: true, created: 30 });
         let orphan = |pid: u32| Process { pid, parent: 88888, exe: "rustc.exe".into(), created: 500, private: 1 << 30, ..Default::default() };
         all.extend([orphan(901), orphan(902), orphan(903)]);
         let first = |mark: Option<&str>| First { mark: mark.map(String::from), ..Default::default() };
@@ -585,7 +601,7 @@ mod tests {
         let cores = std::thread::available_parallelism().unwrap().get() as i64;
         all.iter_mut().find(|p| p.pid == 102).unwrap().cpu = SECOND * cores / 4;
         step(&mut w, &all, 12 * G, 2);
-        let build = w.groups.iter().find(|g| g.id == "work:29664").unwrap();
+        let build = w.groups.iter().find(|g| g.id == "work:29664:30").unwrap();
         assert!((build.cpu - 25.0).abs() < 0.1, "{}", build.cpu);
         assert_eq!(w.cpu, 50.0);
         assert_eq!(build.name, "Rust build");
@@ -625,6 +641,31 @@ mod tests {
             step(&mut w, &some, 12 * G, KEPT as i64 + 50 + s);
         }
         assert!(!w.tracks.contains_key("chrome") && w.find("chrome").is_none(), "forgotten when it leaves the timeline");
+    }
+
+    #[test]
+    fn a_helper_never_gives_its_name_to_other_work() {
+        let name = |parts: &[(&str, &str)]| {
+            let mut g = Group { id: String::new(), name: String::new(), about: String::new(), what: String::new(), by: String::new(), safe: Safe::Careful, why: String::new(), icon: String::new(), members: Vec::new(), windows: Vec::new(), cpu: 0.0, memory: 0, steady_cpu: 0.0, steady_memory: 0.0 };
+            g.members = parts.iter().map(|(exe, label)| Member { key: (9, 9), exe: (*exe).into(), label: (*label).into(), cpu: 0.0, memory: 0 }).collect();
+            World::default().describe_work((9, 9), &mut g);
+            g.name
+        };
+        let helper = [("node.exe", "Desktop Commander"), ("cmd.exe", "Commands"), ("conhost.exe", "Command window")];
+        assert_eq!(name(&helper), "Desktop Commander");
+        for busy in [("bash.exe", "Commands"), ("powershell.exe", "Commands"), ("node.exe", "Node.js"), ("test.exe", "test")] {
+            assert_ne!(name(&[&helper[..], &[busy]].concat()), "Desktop Commander", "{busy:?} is work");
+        }
+    }
+
+    #[test]
+    fn events_of_one_moment_stay_apart() {
+        let mut w = World::default();
+        for short in ["a", "b", "c"] {
+            w.add(Event { at: 5 * SECOND, kind: What::Closed, short: short.into(), title: String::new(), what: String::new(), by: String::new() });
+        }
+        let times: HashSet<i64> = w.events.iter().map(|e| e.at).collect();
+        assert_eq!(times.len(), 3);
     }
 
     #[test]

@@ -70,8 +70,8 @@ pub enum Command {
     Zoom,
     /// Ask this app's windows to close.
     Ask(String),
-    /// End this app's processes.
-    End(String),
+    /// End these processes of this app: the ones that were there when the question was asked.
+    End(String, Vec<crate::sample::Key>),
     /// Watch on when the window is closed, or don't.
     Keep(bool),
 }
@@ -82,6 +82,7 @@ pub struct Question {
     pub title: String,
     pub text: String,
     pub yes: &'static str,
+    pub keys: Vec<crate::sample::Key>,
 }
 
 struct Theme {
@@ -649,6 +650,7 @@ impl Ui {
             x += wide;
         }
         self.shares.retain(|id, _| shares.iter().any(|s| s.id == *id));
+        self.gliding.retain(|id| shares.iter().any(|s| s.id == *id));
 
         // Which colour is what, over as many lines as it needs.
         let (mut x, mut y) = (r.x, bar.bottom() + 8.0);
@@ -1060,7 +1062,7 @@ impl Ui {
         c.text(word, rect(x, y + 16.0, w, 18.0), HEAD, ink, Align::Left);
         y += 34.0 + c.paragraph(&g.why, x, y + 34.0, w, BODY, t.ink) + 12.0;
 
-        let can = live && self.past.is_none() && g.safe != Safe::Never;
+        let can = self.closable(world).is_some_and(|c| c.id == g.id);
         let foot = r.bottom() - 16.0 - 28.0;
         // At the bottom, or below the text if there is not enough room.
         let y_buttons = foot.max(y);
@@ -1188,6 +1190,19 @@ impl Ui {
         }
     }
 
+    /// The mouse went to something else while its button was down.
+    pub fn cancel(&mut self) {
+        self.pressed = None;
+    }
+
+    /// The window goes out of sight. A question must not wait there for hours.
+    pub fn hide(&mut self) {
+        self.question = None;
+        self.to_now();
+        self.cancel();
+        self.left();
+    }
+
     pub fn left(&mut self) {
         self.mouse = None;
     }
@@ -1234,7 +1249,7 @@ impl Ui {
             Hit::Now => self.to_now(),
             Hit::Quit | Hit::Stop => return self.quit(world),
             Hit::Force => self.ask_force(world),
-            Hit::Yes => return self.question.take().map(|q| Command::End(q.id)),
+            Hit::Yes => return self.question.take().map(|q| Command::End(q.id, q.keys)),
             Hit::No => self.question = None,
             Hit::Keep => {
                 self.keep = !self.keep;
@@ -1261,14 +1276,15 @@ impl Ui {
     /// The picked app, if it may be closed.
     fn closable<'a>(&self, world: &'a World) -> Option<&'a Group> {
         let id = self.picked.as_deref().filter(|_| self.past.is_none() && self.event.is_none())?;
-        world.groups.iter().find(|g| g.id == id).filter(|g| g.safe != Safe::Never)
+        // Not one that a search has put out of sight.
+        world.groups.iter().find(|g| g.id == id).filter(|g| g.safe != Safe::Never && self.shown.iter().any(|l| l.id == g.id))
     }
 
     fn quit(&mut self, world: &World) -> Option<Command> {
         let g = self.closable(world)?;
         if g.windows.is_empty() {
             // There is no window to ask, so it would end at once: that needs a question.
-            self.question = Some(Question { id: g.id.clone(), title: format!("Quit \u{201C}{}\u{201D}?", g.name), text: format!("It has no window that could ask you to save, so it ends at once. {}", g.why), yes: "Quit" });
+            self.question = Some(Question { id: g.id.clone(), title: format!("Quit \u{201C}{}\u{201D}?", g.name), text: format!("It has no window that could ask you to save, so it ends at once. {}", g.why), yes: "Quit", keys: g.members.iter().map(|m| m.key).collect() });
             return None;
         }
         Some(Command::Ask(g.id.clone()))
@@ -1276,7 +1292,7 @@ impl Ui {
 
     fn ask_force(&mut self, world: &World) {
         if let Some(g) = self.closable(world) {
-            self.question = Some(Question { id: g.id.clone(), title: format!("Force \u{201C}{}\u{201D} to quit?", g.name), text: "It ends at once. Anything you haven\u{2019}t saved in it is lost.".into(), yes: "Force Quit" });
+            self.question = Some(Question { id: g.id.clone(), title: format!("Force \u{201C}{}\u{201D} to quit?", g.name), text: "It ends at once. Anything you haven\u{2019}t saved in it is lost.".into(), yes: "Force Quit", keys: g.members.iter().map(|m| m.key).collect() });
         }
     }
 
@@ -1330,7 +1346,15 @@ impl Ui {
                 }
                 self.all_marked = false;
             }
-            Key::Back => return self.quit(world),
+            // Goes on with the search. It must never close anything.
+            Key::Back => {
+                if !self.search.is_empty() {
+                    self.searching = true;
+                    self.search.pop();
+                }
+            }
+            Key::Delete if self.searching => {}
+            Key::Delete => return self.quit(world),
             Key::Find => {
                 self.searching = true;
                 self.all_marked = !self.search.is_empty();
@@ -1411,6 +1435,7 @@ pub enum Key {
     Enter,
     Escape,
     Back,
+    Delete,
     Find,
     All,
     Info,
@@ -1579,8 +1604,55 @@ mod tests {
         assert_eq!(t.click(Hit::No), None);
         assert!(t.ui.question.is_none());
         t.click(Hit::Force);
-        assert_eq!(t.click(Hit::Yes), Some(Command::End("work:29664".into())));
+        // More has started since: that wasn't asked about.
+        t.world.groups.iter_mut().find(|g| g.id == "work:29664").unwrap().members.push(crate::model::Member { key: (4242, 1), exe: "new.exe".into(), label: "New".into(), cpu: 0.0, memory: 1 });
+        let Some(Command::End(id, keys)) = t.click(Hit::Yes) else { panic!("nothing happened") };
+        assert_eq!((id.as_str(), keys.len()), ("work:29664", 4));
+        assert!(!keys.contains(&(4242, 1)));
         assert!(t.ui.question.is_none());
+    }
+
+    #[test]
+    fn backspace_never_closes_anything() {
+        let mut t = Try::new(980.0, 720.0);
+        t.ui.typed("chr");
+        t.paint();
+        t.ui.key(&t.world, Key::Down);
+        t.paint();
+        assert_eq!(t.ui.picked.as_deref(), Some("chrome"));
+        assert_eq!(t.ui.key(&t.world, Key::Back), None);
+        assert_eq!((t.ui.search.as_str(), t.ui.searching), ("ch", true), "it goes on with the search");
+        t.ui.key(&t.world, Key::Escape);
+        assert_eq!(t.ui.key(&t.world, Key::Back), None);
+        assert!(t.ui.question.is_none());
+    }
+
+    #[test]
+    fn what_is_out_of_sight_cannot_be_closed() {
+        let mut t = Try::new(980.0, 720.0);
+        t.click(row("chrome"));
+        t.ui.typed("sunsh");
+        t.ui.key(&t.world, Key::Enter);
+        t.paint();
+        assert_eq!(t.names(), ["Sunshine"]);
+        assert_eq!(t.ui.key(&t.world, Key::Delete), None);
+        assert!(t.ui.question.is_none() && t.find(&Hit::Quit).is_none() && t.find(&Hit::Force).is_none() && t.find(&Hit::Stop).is_none());
+    }
+
+    #[test]
+    fn hiding_and_losing_the_mouse_end_what_was_begun() {
+        let mut t = Try::new(980.0, 720.0);
+        t.click(row("chrome"));
+        t.click(Hit::Force);
+        t.ui.hide();
+        assert!(t.ui.question.is_none());
+        t.paint();
+        let g = t.ui.graph;
+        t.ui.press(&t.world, g.x + 50.0, g.y + 5.0);
+        let at = t.ui.past;
+        t.ui.cancel();
+        t.ui.moved(&t.world, g.right() - 50.0, g.y + 5.0);
+        assert_eq!(t.ui.past, at, "the graph follows a button that is up");
     }
 
     #[test]
@@ -1622,7 +1694,7 @@ mod tests {
         for id in ["windows", "security"] {
             t.click(row(id));
             assert!(t.find(&Hit::Quit).is_none() && t.find(&Hit::Force).is_none() && t.find(&Hit::Stop).is_none(), "{id}");
-            assert_eq!(t.ui.key(&t.world, Key::Back), None);
+            assert_eq!(t.ui.key(&t.world, Key::Delete), None);
             assert!(t.ui.question.is_none(), "{id}");
         }
     }
@@ -1634,7 +1706,7 @@ mod tests {
         t.click(Hit::Graph);
         assert!(t.ui.past.is_some());
         assert!(t.find(&Hit::Quit).is_none() && t.find(&Hit::Stop).is_none());
-        assert_eq!(t.ui.key(&t.world, Key::Back), None);
+        assert_eq!(t.ui.key(&t.world, Key::Delete), None);
         t.click(Hit::Now);
         assert!(t.find(&Hit::Quit).is_some());
     }
@@ -1707,7 +1779,7 @@ mod tests {
         assert!(t.ui.search.is_empty() && !t.ui.searching);
         // With the list in charge, the same key means closing.
         t.click(row("chrome"));
-        assert_eq!(t.ui.key(&t.world, Key::Back), Some(Command::Ask("chrome".into())));
+        assert_eq!(t.ui.key(&t.world, Key::Delete), Some(Command::Ask("chrome".into())));
     }
 
     #[test]

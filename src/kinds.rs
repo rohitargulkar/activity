@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use crate::sample::{Details, Process};
+use crate::sample::{Details, Key, Process};
 
 /// Whether closing something is a good idea.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,7 +65,7 @@ const APPS: &[(&[&str], App)] = &[
     (&["sunshine.exe", "sunshinesvc.exe"], app("sunshine", "Sunshine", "Lets you use this PC from another screen.", Careful, "You can't connect to this PC with Moonlight until it runs again.")),
     (&["remoting_host.exe", "remoting_desktop.exe", "remoting_network.exe"], app("remotedesktop", "Chrome Remote Desktop", "Lets you use this PC from another device.", Careful, "You can't connect to this PC until it runs again.")),
     (&["workloadssessionhost.exe", "workloadssessionmanager.exe", "clicktodo.exe", "aixhost.exe"], app("windowsai", "Windows AI features", "Models that Windows keeps ready for Click to Do, search and Settings.", Never, "Windows starts them again. Restarting the PC clears them.")),
-    (&["msmpeng.exe", "mpdefendercoreservice.exe", "nissrv.exe", "securityhealthservice.exe", "securityhealthsystray.exe", "smartscreen.exe", "mpcmdrun.exe"], app("security", "Windows Security", "Checks files and downloads for viruses. It is your only antivirus.", Never, "Your PC would be without protection.")),
+    (&["msmpeng.exe", "mpdefendercoreservice.exe", "nissrv.exe", "securityhealthservice.exe", "securityhealthsystray.exe", "smartscreen.exe", "mpcmdrun.exe", "defendersessionhelper.exe"], app("security", "Windows Security", "Checks files and downloads for viruses. It is your only antivirus.", Never, "Your PC would be without protection.")),
     (&["searchindexer.exe", "searchprotocolhost.exe", "searchfilterhost.exe", "searchhost.exe"], app("search", "Windows Search", "Keeps the list that makes searching for files fast.", Never, "Windows starts it again.")),
     (&["widgetboard.exe", "widgetservice.exe", "widgets.exe", "microsoftstartfeedprovider.exe"], app("widgets", "Widgets", "News and weather from the taskbar.", Yes, "It can come back the next time you sign in.")),
     (&["mixedrealitylinksvc.exe"], app("mixedreality", "Mixed Reality Link", "Connects a headset to this PC. Windows starts it.", Never, "Windows runs it as a service and starts it again.")),
@@ -94,7 +94,7 @@ const OPENED: &[&str] = &["mstsc.exe", "regedit.exe", "mmc.exe", "perfmon.exe", 
 /// Programs that belong to Windows itself, wherever they were started from.
 const SYSTEM: &[&str] = &[
     "", "system", "registry", "memory compression", "secure system", "smss.exe", "csrss.exe", "wininit.exe", "winlogon.exe", "services.exe", "lsass.exe", "lsaiso.exe", "svchost.exe", "fontdrvhost.exe", "dwm.exe", "explorer.exe", "sihost.exe", "taskhostw.exe", "runtimebroker.exe", "startmenuexperiencehost.exe",
-    "shellexperiencehost.exe", "shellhost.exe", "textinputhost.exe", "ctfmon.exe", "applicationframehost.exe", "dllhost.exe", "conhost.exe", "backgroundtaskhost.exe", "spoolsv.exe", "audiodg.exe", "wudfhost.exe", "wmiprvse.exe", "unsecapp.exe", "dashost.exe", "lockapp.exe", "logonui.exe", "userinit.exe", "consent.exe", "vmcompute.exe",
+    "tabtip.exe", "tabtip32.exe", "shellexperiencehost.exe", "shellhost.exe", "textinputhost.exe", "ctfmon.exe", "applicationframehost.exe", "dllhost.exe", "conhost.exe", "backgroundtaskhost.exe", "spoolsv.exe", "audiodg.exe", "wudfhost.exe", "wmiprvse.exe", "unsecapp.exe", "dashost.exe", "lockapp.exe", "logonui.exe", "userinit.exe", "consent.exe", "vmcompute.exe",
     "vmms.exe", "vmmem", "wslservice.exe", "trustedinstaller.exe", "tiworker.exe", "mousocoreworker.exe", "usoclient.exe", "sppsvc.exe", "sgrmbroker.exe", "ngciso.exe", "rundll32.exe", "werfault.exe", "compattelrunner.exe", "system idle process", "useroobebroker.exe", "aggregatorhost.exe", "wlanext.exe", "searchapp.exe", "appactions.exe",
     "crossdeviceresumehost.exe", "microsoft.cmdpal.exe", "monotificationux.exe", "wermgr.exe", "gamebarpresencewriter.exe", "gameinputredistservice.exe", "gameinputsvc.exe", "msdtc.exe", "alg.exe", "locator.exe", "vssvc.exe", "wmiapsrv.exe", "wbengine.exe", "sdiagnhost.exe", "msiexec.exe", "appidcertstorecheck.exe",
 ];
@@ -110,8 +110,8 @@ const TOOLS: &[&str] = &[
 pub enum Place {
     /// An app from the list above.
     Known(&'static str),
-    /// Work started by the Claude chat whose process this is, or by one that has ended (0).
-    Work(u32),
+    /// Work started by the Claude chat whose process this is, or by one that has ended (0, 0).
+    Work(Key),
     /// Another program, by its path in lower case.
     Other(String),
 }
@@ -126,9 +126,9 @@ pub struct Seen<'a> {
     pub details: &'a Details,
 }
 
-/// A Claude chat: the command-line program that the app, or a terminal, runs for it.
-fn is_chat(exe: &str, command: &str) -> bool {
-    exe == "claude.exe" && (command.contains("--output-format stream-json") || command.contains(r"\claude-code\")) && !command.contains("--ant-search-server")
+/// A Claude chat: the command-line program that the app, a terminal or anything else runs for it.
+pub fn is_chat(exe: &str, path: &str, command: &str) -> bool {
+    exe == "claude.exe" && !path.contains(r"\windowsapps\claude_") && !command.contains("--type=") && !command.contains("--ant-search-server")
 }
 
 /// Offhand as it is installed, not a copy that a chat is testing.
@@ -137,78 +137,131 @@ fn is_offhand(exe: &str, path: &str, command: &str) -> bool {
     !trial && (exe.starts_with("offhand-") || (exe == "node.exe" && command.contains(r"\offhand\") && ["offhand.js", "ears.js", "server.js", "voice.js"].iter().any(|f| command.contains(f))))
 }
 
-/// A program built just now or lying in a chat's temporary folder: a test, not an installed app.
+/// A program built just now, lying in a chat's temporary folder, or a browser made for tests:
+/// not an installed app, whatever its name.
 pub fn is_trial(path: &str) -> bool {
-    path.contains(r"\target\") || path.contains(r"\temp\claude\") || path.contains(r"\temp\offhand-")
+    [r"\target\", r"\temp\claude\", r"\temp\offhand-", r"\.cache\puppeteer\", r"\ms-playwright\"].iter().any(|p| path.contains(p))
+}
+
+fn low(s: &Seen) -> (String, String, String) {
+    (s.process.exe.to_lowercase(), s.details.path.to_lowercase(), s.details.command.to_lowercase())
+}
+
+/// What started a process, if that still runs. The number of an ended one may belong to a newer
+/// process now.
+fn parent<'m, 's>(p: &Process, all: &'m HashMap<u32, Seen<'s>>) -> Option<&'m Seen<'s>> {
+    all.get(&p.parent).filter(|q| q.process.pid != p.pid && q.process.pid != 0 && q.process.created <= p.created)
+}
+
+/// The chat that a process works for, however far up. The key that opens Offhand is an end:
+/// what it opens is really in use, even if a chat put the key in place.
+fn chat_above(p: &Process, all: &HashMap<u32, Seen>) -> Option<Key> {
+    let mut at = parent(p, all)?;
+    for _ in 0..24 {
+        let (exe, path, command) = low(at);
+        if exe == "offhand-key.exe" {
+            return None;
+        }
+        if is_chat(&exe, &path, &command) {
+            return match place(at.process.pid, all) {
+                Place::Known("offhand") => None,
+                Place::Work(chat) => Some(chat),
+                _ => Some(at.process.key()),
+            };
+        }
+        at = parent(at.process, all)?;
+    }
+    None
+}
+
+/// Offhand, or a chat that tries it out.
+fn offhand(p: &Process, all: &HashMap<u32, Seen>) -> Place {
+    if p.exe.eq_ignore_ascii_case("offhand-key.exe") {
+        return Place::Known("offhand");
+    }
+    chat_above(p, all).map_or(Place::Known("offhand"), Place::Work)
 }
 
 /// Finds the place of every process. `all` is every process by its number.
+///
+/// Quitting an app ends everything in its place. So a process only joins an app when it is a
+/// helper of it, and what nobody can name stays apart.
 pub fn place(pid: u32, all: &HashMap<u32, Seen>) -> Place {
     if pid == std::process::id() {
         return Place::Known("activity");
     }
     let Some(me) = all.get(&pid) else { return Place::Known("windows") };
-    let exe = me.process.exe.to_lowercase();
-    let path = me.details.path.to_lowercase();
+    let (exe, path, command) = low(me);
     if exe != "conhost.exe" && exe != "rundll32.exe" && SYSTEM.contains(&exe.as_str()) {
         return Place::Known("windows");
     }
     let trial = is_trial(&path);
-    if !trial && let Some(id) = own(&exe, &path, &me.details.command.to_lowercase()) {
+    if is_offhand(&exe, &path, &command) {
+        return offhand(me.process, all);
+    }
+    if !trial && let Some(id) = own(&exe, &path, &command) {
         return Place::Known(id);
     }
     // Look at who started it, and who started that, for something that names it.
-    let mut above = me.process;
+    let tool = TOOLS.contains(&exe.as_str());
+    let mut top = me;
     for _ in 0..24 {
-        let Some(parent) = all.get(&above.parent) else { break };
-        // The number of an ended parent may belong to a newer process now.
-        if parent.process.pid == above.pid || parent.process.created > above.created || parent.process.pid == 0 {
-            break;
+        let Some(up) = parent(top.process, all) else { break };
+        let (exe_up, path_up, command_up) = low(up);
+        if is_offhand(&exe_up, &path_up, &command_up) {
+            return if tool || trial { offhand(up.process, all) } else { other(&exe, &path, &command) };
         }
-        let exe_above = parent.process.exe.to_lowercase();
-        let command = parent.details.command.to_lowercase();
-        let path_above = parent.details.path.to_lowercase();
-        if is_offhand(&exe_above, &path_above, &command) {
-            return Place::Known("offhand");
+        if is_chat(&exe_up, &path_up, &command_up) {
+            let chat = place(up.process.pid, all);
+            return match chat {
+                // A chat that Offhand, or a test of it, runs for itself is part of that.
+                Place::Known("offhand") | Place::Work(_) if tool || trial => chat,
+                // The chat's own search helper is part of the chat.
+                _ if exe == "claude.exe" => Place::Known("claude"),
+                _ if tool || trial => Place::Work(up.process.key()),
+                _ => other(&exe, &path, &command),
+            };
         }
-        if is_chat(&exe_above, &command) {
-            // A chat that Offhand runs for itself is Offhand's.
-            if let Place::Known("offhand") = place(parent.process.pid, all) {
-                return Place::Known("offhand");
-            }
-            // The chat's own search helper is part of the chat.
-            return if exe == "claude.exe" { Place::Known("claude") } else if TOOLS.contains(&exe.as_str()) || trial { Place::Work(parent.process.pid) } else { other(&exe, &path) };
-        }
-        if TOOLS.contains(&exe.as_str()) && !is_trial(&path_above) && let Some(id) = own(&exe_above, &path_above, &command) {
+        // What a file manager opens is not a part of it.
+        if tool && !is_trial(&path_up) && let Some(id) = own(&exe_up, &path_up, &command_up) && id != "filepilot" {
             return Place::Known(id);
         }
-        above = parent.process;
+        if exe_up != "conhost.exe" && SYSTEM.contains(&exe_up.as_str()) {
+            break;
+        }
+        top = up;
     }
     if exe == "claude.exe" {
         return Place::Known("claude");
     }
-    if trial || me.details.command.to_lowercase().contains(r"\temp\claude\") {
-        return Place::Work(0);
+    // Only what lies in a chat's own temporary folder is left over from one. Something in any
+    // other build folder can be yours.
+    if path.contains(r"\temp\claude\") || path.contains(r"\temp\offhand-") || command.contains(r"\temp\claude\") {
+        return Place::Work((0, 0));
     }
     if exe == "conhost.exe" || exe == "rundll32.exe" {
         return Place::Known("windows");
+    }
+    // Two command lines are two things, though the program is the same.
+    if tool {
+        return Place::Other(format!("tool:{}:{}:{}", top.process.exe.to_lowercase(), top.process.pid, top.process.created));
     }
     let company = me.details.company.to_lowercase();
     if let Some((_, a)) = MAKERS.iter().find(|(maker, _)| company.contains(maker)) {
         return Place::Known(if a.id == "hp2" { "hp" } else { a.id });
     }
     // Services that Windows doesn't tell more about than their name.
-    if company.is_empty() {
+    if company.is_empty() && path.is_empty() {
         let starts = |s: &[&str]| s.iter().any(|s| exe.starts_with(s));
         let id = if starts(&["hp", "sysinfocap", "apphelpercap", "networkcap", "diagscap", "touchpointanalytics"]) { "hp" } else if starts(&["rtk", "realtek"]) { "realtek" } else if starts(&["amd", "atie"]) { "amd" } else if starts(&["syntp"]) { "touchpad" } else { "" };
         if let Some((_, a)) = MAKERS.iter().find(|(_, a)| a.id == id) {
             return Place::Known(a.id);
         }
     }
-    if path.starts_with(r"c:\windows\") && company.contains("microsoft") && !OPENED.contains(&exe.as_str()) && !TOOLS.contains(&exe.as_str()) {
+    if path.starts_with(r"c:\windows\") && company.contains("microsoft") && !OPENED.contains(&exe.as_str()) {
         return Place::Known("windows");
     }
-    other(&exe, &path)
+    other(&exe, &path, &command)
 }
 
 /// A command line or a script, whoever made it.
@@ -219,38 +272,52 @@ pub fn is_tool(exe: &str) -> bool {
 /// Whether a place found this way may still be wrong: a tool or a test whose starter has ended.
 pub fn unsure(process: &Process, details: &Details, place: &Place) -> bool {
     match place {
-        Place::Work(0) => true,
+        Place::Work((0, 0)) => true,
         Place::Other(_) => is_tool(&process.exe) || is_trial(&details.path.to_lowercase()),
         _ => false,
     }
 }
 
-fn other(exe: &str, path: &str) -> Place {
-    Place::Other(if path.is_empty() { exe.to_string() } else { path.to_string() })
+fn other(exe: &str, path: &str, command: &str) -> Place {
+    let name = if path.is_empty() { exe } else { path };
+    // Web pages inside another app belong to that one, not to all such pages.
+    Place::Other(match web_host(exe, command) {
+        Some(host) => format!("{name}|{host}"),
+        None => name.to_string(),
+    })
+}
+
+/// The app that shows web pages with Windows' built-in browser, by its program's name.
+pub fn web_host(exe: &str, command: &str) -> Option<String> {
+    if !exe.eq_ignore_ascii_case("msedgewebview2.exe") {
+        return None;
+    }
+    let command = command.to_lowercase();
+    Some(command.split("--webview-exe-name=").nth(1).and_then(|r| r.split([' ', '"']).next()).unwrap_or_default().to_string())
 }
 
 /// The app a program is by its own name, path and command line.
 fn own(exe: &str, path: &str, command: &str) -> Option<&'static str> {
-    if is_offhand(exe, path, command) {
-        return Some("offhand");
-    }
+    let listed = |name: &str| APPS.iter().find(|(names, _)| names.contains(&name)).map(|(_, a)| a.id);
     if exe == "claude.exe" {
         // Claude in a terminal or run by another program is placed by what started it.
         return path.contains(r"\windowsapps\claude_").then_some("claude");
     }
-    // Web pages inside other apps: Windows' search box, mostly.
-    if exe == "msedgewebview2.exe" {
-        let host = command.split("--webview-exe-name=").nth(1).and_then(|r| r.split([' ', '"']).next()).unwrap_or_default();
-        return match host {
+    if let Some(host) = web_host(exe, command) {
+        return match host.as_str() {
             "searchhost.exe" => Some("search"),
             "widgetboard.exe" | "widgets.exe" => Some("widgets"),
-            _ => APPS.iter().find(|(names, _)| names.contains(&host)).map(|(_, a)| a.id),
+            _ => listed(&host),
         };
     }
     if exe == "node.exe" && path.contains("openai.codex") {
         return Some("chatgpt");
     }
-    APPS.iter().find(|(names, _)| names.contains(&exe)).map(|(_, a)| a.id)
+    // Other browsers are made from the same program and keep its name.
+    if exe == "chrome.exe" && !path.is_empty() && !path.contains(r"\google\chrome") {
+        return None;
+    }
+    listed(exe)
 }
 
 /// What one program inside an app is, in a few words.
@@ -276,7 +343,7 @@ pub fn part(exe: &str, details: &Details) -> String {
         "dwm.exe" => "Draws the windows",
         "taskmgr.exe" => "Task Manager",
         "claude.exe" if has("--ant-search-server") => "File search for a chat",
-        "claude.exe" if is_chat(&name, &command) => "Chat",
+        "claude.exe" if is_chat(&name, &details.path.to_lowercase(), &command) => "Chat",
         "node.exe" if has("ears.js") => "Speech to text",
         "node.exe" if has("offhand.js") => "Offhand",
         "node.exe" if has("desktop-commander") => "Desktop Commander",
@@ -360,9 +427,9 @@ pub mod tests {
     #[test]
     fn builds_belong_to_the_chat_that_started_them() {
         for pid in [100, 101, 102, 103] {
-            assert_eq!(placed(pid), Place::Work(29664), "process {pid}");
+            assert_eq!(placed(pid), Place::Work((29664, 30)), "process {pid}");
         }
-        assert_eq!(placed(600), Place::Work(0), "its chat has ended");
+        assert_eq!(placed(600), Place::Work((0, 0)), "its chat has ended");
     }
 
     #[test]
@@ -378,14 +445,14 @@ pub mod tests {
             assert_eq!(placed(pid), Place::Known("offhand"), "process {pid}");
         }
         for pid in [200, 201] {
-            assert_eq!(placed(pid), Place::Work(17876), "process {pid}");
+            assert_eq!(placed(pid), Place::Work((17876, 30)), "process {pid}");
         }
     }
 
     #[test]
     fn stand_ins_are_not_the_real_apps() {
-        assert_eq!(placed(301), Place::Work(17876));
-        assert_eq!(placed(302), Place::Work(17876), "a pretend Spotify");
+        assert_eq!(placed(301), Place::Work((17876, 30)));
+        assert_eq!(placed(302), Place::Work((17876, 30)), "a pretend Spotify");
     }
 
     #[test]
@@ -407,6 +474,66 @@ pub mod tests {
     fn a_shell_you_opened_is_its_own() {
         assert!(matches!(placed(400), Place::Other(p) if p.contains("powershell")));
         assert_eq!(placed(30584), Place::Known("chrome"));
+    }
+
+    /// Places what is added to the made-up PC.
+    fn with(more: &[(u32, u32, &str, i64, &str, &str)]) -> impl Fn(u32) -> Place + use<> {
+        let mut all = night();
+        for (pid, parent, exe, created, path, command) in more {
+            all.push((Process { pid: *pid, parent: *parent, exe: (*exe).into(), created: *created, ..Default::default() }, Details { path: (*path).into(), command: (*command).into(), ..Default::default() }));
+        }
+        move |pid| place(pid, &all.iter().map(|(process, details)| (process.pid, Seen { process, details })).collect())
+    }
+
+    #[test]
+    fn what_you_build_yourself_is_not_a_leftover() {
+        let place = with(&[(700, 21464, "mygame.exe", 100, r"C:\code\mygame\target\release\mygame.exe", ""), (701, 99999, "mygame.exe", 100, r"C:\code\mygame\target\release\mygame.exe", ""), (702, 99999, "x.exe", 100, r"C:\Users\me\AppData\Local\Temp\claude\s\2\target\x.exe", "")]);
+        assert!(matches!(place(700), Place::Other(_)) && matches!(place(701), Place::Other(_)));
+        assert_eq!(place(702), Place::Work((0, 0)));
+    }
+
+    #[test]
+    fn a_chat_in_a_terminal_is_a_chat() {
+        let place = with(&[(710, 21464, "powershell.exe", 100, r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe", ""), (711, 710, "claude.exe", 101, r"C:\Users\me\.local\bin\claude.exe", "claude"), (712, 711, "app.exe", 102, r"C:\code\app\target\debug\app.exe", ""), (713, 711, "bash.exe", 103, "", "")]);
+        assert_eq!(place(711), Place::Known("claude"));
+        assert_eq!((place(712), place(713)), (Place::Work((711, 101)), Place::Work((711, 101))), "its work is in use, not left over");
+        assert_eq!(part("claude.exe", &Details { path: r"C:\Users\me\.local\bin\claude.exe".into(), command: "claude".into(), ..Default::default() }), "Chat");
+    }
+
+    #[test]
+    fn two_command_lines_are_two_things() {
+        let bash = r"C:\Program Files\Git\usr\bin\bash.exe";
+        let place = with(&[(720, 21464, "bash.exe", 100, bash, ""), (721, 720, "sleep.exe", 101, "", ""), (722, 88888, "bash.exe", 102, bash, "")]);
+        assert_eq!(place(720), place(721), "what runs in it goes with it");
+        assert_ne!(place(720), place(722), "quitting one would end the other");
+    }
+
+    #[test]
+    fn test_browsers_are_not_your_chrome() {
+        let test = r"C:\Users\me\.cache\puppeteer\chrome\win64-130\chrome.exe";
+        let place = with(&[(730, 100, "chrome.exe", 100, test, ""), (731, 88888, "chrome.exe", 100, test, ""), (732, 21464, "chrome.exe", 100, r"C:\Tools\Other\chrome.exe", "")]);
+        assert_eq!(place(730), Place::Work((29664, 30)));
+        assert!(matches!(place(731), Place::Other(_)) && matches!(place(732), Place::Other(_)));
+        assert_eq!(place(29428), Place::Known("chrome"));
+    }
+
+    #[test]
+    fn offhand_keeps_to_its_own_helpers() {
+        let node = r"C:\Program Files\nodejs\node.exe";
+        let run = r"node.exe C:\Users\me\Projects\offhand\windows\windows\offhand.js";
+        let place = with(&[(740, 20740, "paint.exe", 100, r"C:\Tools\paint.exe", ""), (741, 100, "node.exe", 100, node, run), (742, 741, "claude.exe", 101, "", "claude.exe --print"), (743, 742, "node.exe", 102, node, "node.exe x.js"), (744, 100, "offhand-key.exe", 100, r"C:\Users\me\.offhand\programs\offhand-key.exe", ""), (745, 744, "node.exe", 101, node, run)]);
+        assert!(matches!(place(740), Place::Other(_)), "started from its command line, but another app");
+        for pid in [741, 742, 743] {
+            assert_eq!(place(pid), Place::Work((29664, 30)), "a chat tries it out: {pid}");
+        }
+        assert_eq!((place(744), place(745)), (Place::Known("offhand"), Place::Known("offhand")), "a chat only put the key in place");
+    }
+
+    #[test]
+    fn web_pages_belong_to_their_app() {
+        let place = with(&[(750, 1, "msedgewebview2.exe", 100, r"C:\W\msedgewebview2.exe", "x --webview-exe-name=One.exe --y"), (751, 1, "msedgewebview2.exe", 100, r"C:\W\msedgewebview2.exe", "x --webview-exe-name=Two.exe --y")]);
+        assert_ne!(place(750), place(751));
+        assert!(matches!(with(&[(760, 1, "hpsim.exe", 100, r"C:\Tools\hpsim.exe", "")])(760), Place::Other(_)), "a name alone says little when more is known");
     }
 
     #[test]

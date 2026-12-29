@@ -173,7 +173,7 @@ pub fn chat_of(pid: u32) -> Option<String> {
             let parameters = read(basic[1] + PARAMETERS)?;
             let (values, size) = (read(parameters + VALUES)?, read(parameters + SIZE)?.min(256 * 1024));
             let mut text = vec![0u16; size / 2];
-            ReadProcessMemory(process, values as *const c_void, text.as_mut_ptr().cast(), size, None).ok()?;
+            ReadProcessMemory(process, values as *const c_void, text.as_mut_ptr().cast(), text.len() * 2, None).ok()?;
             mark_in(&text)
         })();
         let _ = CloseHandle(process);
