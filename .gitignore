@@ -1,0 +1,11 @@
+target/
+*.log
+shots/
+/Activity.exe
+/build-queue.txt
+shots/
+*.png.tmp
+.env*
+*.pem
+*.key
+settings.txt
