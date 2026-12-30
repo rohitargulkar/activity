@@ -7,6 +7,7 @@ A task manager for one PC, in Rust. It says in plain words what is using memory 
 - **One bar for all memory** (or the processor), split by app. Click a part of it, or its name below, to pick that app. The others step back in the bar and the graph while one is picked.
 - **A timeline of up to 30 minutes.** Click or drag on it to see what was using what at that moment. It marks when memory ran out, when big apps opened and closed, and windows that flashed.
 - **Says what each app is**, who started it and whether to close it. A badge on its icon shows that at a glance: green is safe, yellow costs something, red is needed. Quit asks the app nicely, so it can still ask to save. Force Quit asks you first. Windows and its antivirus can't be closed.
+- **Storage** (the third tab): what fills the disk, with the same badges. Green is what programs make again by themselves: build files, web caches, old temporary files. It can be cleaned at once or one by one, always after a question. What is yours is only shown.
 - **Keep watching** (off at first; the switch is at the bottom right when no app is picked): goes on after the window is closed, starts with Windows, warns when memory runs out, and asks about waste.
 - **Asks about waste** in a small message in the lower corner, with Ignore, Always Quit and Quit:
 
@@ -24,7 +25,7 @@ A task manager for one PC, in Rust. It says in plain words what is using memory 
   At most one question in 10 minutes, the same one after 4 hours at the earliest, and none while a film or game fills the screen or nobody is there. It never touches Windows, its antivirus, drivers, a chat that is working or what it runs. Your choices are listed above the switch, each with a cross that takes it back.
 
 ## Keys
-Up, Down, Home, End: pick. Right, Left: show or hide the parts, or move through time while looking back. Just type, or Ctrl+F: search. Delete: quit the picked app. Ctrl+1, Ctrl+2: memory, processor. Ctrl+I: the panel at the side. Esc: back. Ctrl+W: close. Ctrl+Q: end it, also when it keeps watching.
+Up, Down, Home, End: pick. Right, Left: show or hide the parts, or move through time while looking back. Just type, or Ctrl+F: search. Delete: quit the picked app. Ctrl+1, Ctrl+2, Ctrl+3: memory, processor, storage. Ctrl+I: the panel at the side. Esc: back. Ctrl+W: close. Ctrl+Q: end it, also when it keeps watching.
 
 ## Build, test, install
 ```
@@ -49,6 +50,8 @@ powershell -ExecutionPolicy Bypass -File install.ps1
 | `keep.rs` | Watching on in the background, and what you chose |
 | `waste.rs` | What counts as waste, and how often to ask. **All the limits are here.** |
 | `message.rs` | The small message that asks |
+| `storage.rs` | What fills the disk, and cleaning it. **What may be deleted is decided here.** |
+| `ui/paint/store.rs` | How the tab about the disk looks |
 | `demo.rs`, `shot.rs`, `profile.rs` | A made-up PC, pictures without a window, and where the time goes |
 
 ## Testing without touching the screen

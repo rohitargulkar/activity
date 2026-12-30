@@ -53,6 +53,9 @@ pub fn run(args: &[String]) -> windows::core::Result<()> {
         canvas.end()?;
         return gfx::save(&kit, &picture, &out);
     }
+    if has("--storage") {
+        (ui.storage, ui.store, ui.store_picked) = (true, crate::storage::demo(), value("--place"));
+    }
     if has("--choices") {
         ui.keep = true;
         ui.choices = vec![("a".into(), "Widgets".into(), true), ("b".into(), "Idle chats".into(), true), ("c".into(), "HP helpers, when busy".into(), false)];

@@ -2,6 +2,7 @@
 //!   activity.exe           opens the window
 //!   activity.exe --demo    opens it with a made-up PC, where nothing can be closed
 //!   activity.exe --list    writes the same as text, for tests and for asking from a terminal
+//!   activity.exe --disk    writes what fills the disk, and deletes nothing
 //!   activity.exe --shot    draws the window into a picture, see shot.rs
 
 #![cfg_attr(not(test), windows_subsystem = "windows")]
@@ -17,6 +18,7 @@ mod model;
 mod profile;
 mod sample;
 mod shot;
+mod storage;
 mod ui;
 mod waste;
 mod win;
@@ -35,6 +37,12 @@ fn main() {
             let _ = windows::Win32::System::Console::AttachConsole(windows::Win32::System::Console::ATTACH_PARENT_PROCESS);
         }
         list(has("--all"));
+    } else if has("--disk") {
+        // What the tab about the disk shows. This only looks.
+        unsafe {
+            let _ = windows::Win32::System::Console::AttachConsole(windows::Win32::System::Console::ATTACH_PARENT_PROCESS);
+        }
+        storage::list();
     } else if let Some(i) = args.iter().position(|a| a == "--profile") {
         let _ = profile::run(args.get(i + 1).map_or("profile.txt", String::as_str));
     } else if has("--shot") {

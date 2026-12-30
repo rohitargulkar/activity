@@ -5,6 +5,8 @@
 
 use super::*;
 
+mod store;
+
 /// Between the cards and around them.
 const GAP: f32 = 10.0;
 /// From the edge of a card to what is in it.
@@ -128,7 +130,7 @@ impl Ui {
     /// Whether the graph glides by itself now. Then it is drawn alone, over what was there: so
     /// never while something lies in front of it.
     pub fn glides(&self) -> bool {
-        self.motion && !self.still()
+        self.motion && !self.still() && !self.storage
     }
 
     // ---- the whole ----
@@ -145,7 +147,7 @@ impl Ui {
         let over = self.mouse.and_then(|(x, y)| self.hit(x, y));
         self.hits.clear();
         // What it asks about has ended by itself.
-        if self.question.as_ref().is_some_and(|q| !world.groups.iter().any(|g| g.id == q.id)) {
+        if self.question.as_ref().is_some_and(|q| q.clean.is_empty() && !world.groups.iter().any(|g| g.id == q.id)) {
             self.question = None;
         }
         // The moment that is looked back at is no longer kept.
@@ -167,12 +169,16 @@ impl Ui {
         let side = self.go("side", (self.inspector && fits) as u8 as f32, Feel::Calm, 0.002);
         let main = rect(GAP, BAR, w - 2.0 * GAP - (SIDE + GAP) * side, h - BAR - GAP);
 
-        let mut moving = false;
-        let bottom = self.paint_top(c, world, main, h, over, now, &mut moving);
-        self.drawn[1] = self.drawn[1].wrapping_add(moving as u32);
-        let bar_moves = std::mem::take(&mut moving);
-        self.paint_list(c, world, rect(main.x, bottom + GAP, main.w, (main.bottom() - bottom - GAP).max(0.0)), &mut moving);
-        self.drawn[2] = self.drawn[2].wrapping_add(moving as u32);
+        let (mut moving, mut bar_moves) = (false, false);
+        if self.storage {
+            self.graph = Rect::default();
+            self.paint_store(c, main);
+        } else {
+            let bottom = self.paint_top(c, world, main, h, over, now, &mut bar_moves);
+            self.drawn[1] = self.drawn[1].wrapping_add(bar_moves as u32);
+            self.paint_list(c, world, rect(main.x, bottom + GAP, main.w, (main.bottom() - bottom - GAP).max(0.0)), &mut moving);
+            self.drawn[2] = self.drawn[2].wrapping_add(moving as u32);
+        }
 
         if side > 0.001 {
             self.paint_side(c, world, rect(w - (SIDE + GAP) * side, BAR, SIDE, h - BAR - GAP), now);
@@ -270,17 +276,18 @@ impl Ui {
         let (mood, serious) = self.mood(world);
         let ink = if self.active { t.ink } else { t.dim };
         // As wide as the card below, together with the two buttons.
-        let long = (w - 490.0).clamp(110.0, SIDE - 78.0);
+        let long = (w - 504.0).clamp(96.0, SIDE - 78.0);
         let search = rect(w - GAP - long, 12.0, long, 28.0);
         let info = rect(search.x - 44.0, 12.0, 34.0, 28.0);
         let stop = rect(info.x - 34.0, 12.0, 34.0, 28.0);
-        let tabs = rect(stop.x - 182.0, 12.0, 172.0, 28.0);
+        let wide = if w < 700.0 { 204.0 } else { 246.0 };
+        let tabs = rect(stop.x - wide - 10.0, 12.0, wide, 28.0);
         let room = tabs.x - 94.0;
         c.text("Activity", rect(88.0, 9.0, room, 18.0), HEAD, ink, Align::Left);
         c.circle(91.5, 34.0, 3.0, if serious { t.warn } else { t.colours[5] });
         c.text(mood, rect(99.0, 26.0, room - 11.0, 15.0), SMALL, if serious { t.warn } else { t.dim }, Align::Left);
 
-        self.choice(c, "tabs", tabs, &[("Memory", self.view == View::Memory, Hit::View(View::Memory)), ("Processor", self.view == View::Processor, Hit::View(View::Processor))]);
+        self.choice(c, "tabs", tabs, &[("Memory", !self.storage && self.view == View::Memory, Hit::View(View::Memory)), ("Processor", !self.storage && self.view == View::Processor, Hit::View(View::Processor)), ("Storage", self.storage, Hit::Storage)]);
 
         self.surface(c, rect(stop.x, 12.0, 68.0, 28.0), 14.0, 4.0);
         let can = self.closable(world).is_some();
@@ -991,6 +998,7 @@ impl Ui {
         self.surface(c, r, CORNER, 9.0);
         // What it tells about changes: the new words come up softly.
         let about = match self.event {
+            _ if self.storage => format!("place {}", self.store_picked.as_deref().unwrap_or_default()),
             Some(at) => format!("event {at}"),
             None => self.picked.clone().unwrap_or_default(),
         };
@@ -1002,7 +1010,8 @@ impl Ui {
         }
         let told = self.go("told", 1.0, Feel::Calm, 0.01);
         c.strength(told);
-        self.paint_about(c, world, Rect { y: r.y + 6.0 * (1.0 - told), ..r }, now);
+        let r = Rect { y: r.y + 6.0 * (1.0 - told), ..r };
+        if self.storage { self.paint_place(c, r) } else { self.paint_about(c, world, r, now) }
         c.strength(1.0);
     }
 
@@ -1225,7 +1234,8 @@ impl Ui {
         c.round(r, 20.0, t.sheet);
         c.outline(r, 20.0, 1.0, t.edge);
         let name = world.find(&q.id).map_or(String::new(), |g| g.name.clone());
-        self.tile(c, world, &q.id, &name, rect(r.x + wide / 2.0 - 28.0, r.y + 20.0, 56.0, 56.0));
+        let tile = rect(r.x + wide / 2.0 - 28.0, r.y + 20.0, 56.0, 56.0);
+        if q.clean.is_empty() { self.tile(c, world, &q.id, &name, tile) } else { self.paint_clean_tile(c, &q, tile) }
         let (x, mut y) = (r.x + edge, r.y + 88.0);
         y += c.paragraph_at(&q.title, x, y, inner, HEAD, t.ink, Align::Middle) + 6.0;
         y += c.paragraph_at(&q.text, x, y, inner, BODY, t.dim, Align::Middle) + 18.0;

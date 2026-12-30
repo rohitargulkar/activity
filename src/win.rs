@@ -28,6 +28,7 @@ use crate::kinds::Safe;
 use crate::model::{What, World};
 use crate::ui::{Command, Hit, Key, Ui, View};
 use crate::look::{Look, Looker};
+use crate::storage::{self, How, Job, Store};
 use crate::waste::{self, Answer, Do, Guard, Waste, Why};
 use crate::{close, keep, message, sample, words};
 
@@ -39,6 +40,8 @@ const SAVE: u32 = WM_APP + 1;
 const COME: u32 = WM_APP + 2;
 /// The other thread has looked at the PC.
 const LOOKED: u32 = WM_APP + 4;
+/// The thread that knows the disk has something to tell.
+const STORED: u32 = WM_APP + 6;
 
 struct App {
     window: HWND,
@@ -75,6 +78,9 @@ struct App {
     ask: Sender<()>,
     seen: Receiver<Look>,
     looking: bool,
+    /// To the thread that knows the disk, and back. It starts when that tab is opened first.
+    disk: Option<(Sender<Job>, Receiver<Store>)>,
+    disk_at: Option<Instant>,
     /// How often and how long: turns, looks at the PC, whole pictures, graphs, canvases made. For tests.
     spent: [(u32, Duration); 5],
 }
@@ -136,7 +142,7 @@ pub fn run(software: bool, hidden: bool, demo: bool) -> Result<()> {
         });
         let now = Instant::now();
         let mut app = App {
-            window, kit: Kit::new()?, canvas: None, world, ui: Ui::default(), dpi, start: now, next_look: now, stale: true, moving: false, drawn: now, touched: now, battery: sample::battery().0, software, tracking: false, asked: None, opened: Vec::new(), picture: class.hIcon, warned: None, choices: if demo { Default::default() } else { keep::Choices::read() }, guard: Guard::new(haste), asking: None, looks: 0, demo, ask, seen, looking: false, spent: Default::default(),
+            window, kit: Kit::new()?, canvas: None, world, ui: Ui::default(), dpi, start: now, next_look: now, stale: true, moving: false, drawn: now, touched: now, battery: sample::battery().0, software, tracking: false, asked: None, opened: Vec::new(), picture: class.hIcon, warned: None, choices: if demo { Default::default() } else { keep::Choices::read() }, guard: Guard::new(haste), asking: None, looks: 0, demo, ask, seen, looking: false, disk: None, disk_at: None, spent: Default::default(),
         };
         app.tell_choices();
         app.look_of_windows();
@@ -410,6 +416,39 @@ impl App {
         (title, freed)
     }
 
+    /// Gives the thread that knows the disk something to do.
+    fn on_disk(&mut self, job: Job) {
+        if self.demo {
+            self.ui.store = storage::demo();
+            return;
+        }
+        if self.disk.is_none() {
+            let Some(home) = storage::Home::new() else { return };
+            let ((ask, asked), (tell, told)) = (channel(), channel());
+            let window = self.window.0 as isize;
+            std::thread::spawn(move || unsafe {
+                // It must not get in the way of anything.
+                let _ = windows::Win32::System::Threading::SetThreadPriority(windows::Win32::System::Threading::GetCurrentThread(), windows::Win32::System::Threading::THREAD_PRIORITY_LOWEST);
+                storage::work(&home, asked, |store| {
+                    let _ = tell.send(store);
+                    let _ = PostMessageW(Some(HWND(window as *mut _)), STORED, WPARAM(0), LPARAM(0));
+                });
+            });
+            self.disk = Some((ask, told));
+        }
+        if matches!(job, Job::Look) {
+            // Not again for a while: it reads much.
+            if self.disk_at.is_some_and(|at| at.elapsed() < Duration::from_secs(300)) {
+                return;
+            }
+            self.disk_at = Some(Instant::now());
+            self.ui.store.looking = true;
+        }
+        if let Some((ask, _)) = &self.disk {
+            let _ = ask.send(job);
+        }
+    }
+
     /// Someone answered the small message, or nobody did. Returns whether to come to the front.
     fn answered(&mut self, answer: Answer) -> bool {
         let Some(w) = self.asking.take() else { return false };
@@ -534,7 +573,7 @@ fn come(window: HWND) {
 /// with messages at once.
 fn carry_out(window: HWND, command: Option<Command>) {
     let Some(command) = command else { return };
-    if matches!(command, Command::Ask(_) | Command::End(..) | Command::Keep(_) | Command::Forget(_)) && with(|a| a.demo) != Some(false) {
+    if matches!(command, Command::Ask(_) | Command::End(..) | Command::Keep(_) | Command::Forget(_) | Command::Clean(_) | Command::Show(_)) && with(|a| a.demo) != Some(false) {
         return;
     }
     unsafe {
@@ -559,6 +598,17 @@ fn carry_out(window: HWND, command: Option<Command>) {
                     a.choices.save();
                     a.tell_choices();
                 });
+            }
+            Command::LookAtDisk => drop(with(|a| a.on_disk(Job::Look))),
+            Command::Clean(ids) => drop(with(|a| a.on_disk(Job::Clean(ids)))),
+            Command::Show(id) => {
+                let place = with(|a| a.ui.store.places.iter().find(|p| p.id == id).map(|p| (p.how, p.roots.first().cloned()))).flatten();
+                let what = match place {
+                    Some((How::Apps, _)) => "ms-settings:appsfeatures".into(),
+                    Some((_, Some(root))) => root.into_os_string(),
+                    _ => return,
+                };
+                let _ = std::process::Command::new("explorer.exe").arg(what).spawn();
             }
             Command::Minimize => drop(ShowWindow(window, SW_MINIMIZE)),
             Command::Zoom => drop(ShowWindow(window, if IsZoomed(window).as_bool() { SW_RESTORE } else { SW_MAXIMIZE })),
@@ -835,6 +885,7 @@ unsafe extern "system" fn answer(window: HWND, message: u32, wide: WPARAM, long:
                     VK_I if control => Key::Info,
                     VK_1 if control => Key::View(View::Memory),
                     VK_2 if control => Key::View(View::Processor),
+                    VK_3 if control => Key::Storage,
                     _ => return done,
                 };
                 let command = with(|a| {
@@ -860,6 +911,15 @@ unsafe extern "system" fn answer(window: HWND, message: u32, wide: WPARAM, long:
             }
             LOOKED => {
                 with(|a| a.looked());
+                return done;
+            }
+            STORED => {
+                with(|a| {
+                    while let Some(store) = a.disk.as_ref().and_then(|(_, told)| told.try_recv().ok()) {
+                        a.ui.store = store;
+                        a.stale = true;
+                    }
+                });
                 return done;
             }
             message::ANSWERED => {

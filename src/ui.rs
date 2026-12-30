@@ -44,6 +44,12 @@ pub enum View {
 pub enum Hit {
     Light(u8),
     View(View),
+    /// The tab about the disk, and what can be done in it.
+    Storage,
+    Place(String),
+    Clean(String),
+    CleanAll,
+    Show(String),
     Span(usize),
     Search,
     ClearSearch,
@@ -83,6 +89,12 @@ pub enum Command {
     Keep(bool),
     /// Ask about this again.
     Forget(String),
+    /// Look at what fills the disk.
+    LookAtDisk,
+    /// Delete what is in these places.
+    Clean(Vec<String>),
+    /// Open this place in Explorer.
+    Show(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -92,6 +104,8 @@ pub struct Question {
     pub text: String,
     pub yes: &'static str,
     pub keys: Vec<crate::sample::Key>,
+    /// The places on the disk it is about, if it isn't about an app.
+    pub clean: Vec<String>,
 }
 
 pub struct Theme {
@@ -210,6 +224,10 @@ struct Still {
 }
 
 pub struct Ui {
+    /// The tab about the disk is shown.
+    pub storage: bool,
+    pub store: crate::storage::Store,
+    pub store_picked: Option<String>,
     pub view: View,
     pub sort: View,
     pub span: usize,
@@ -290,6 +308,7 @@ pub struct Ui {
 impl Default for Ui {
     fn default() -> Self {
         Ui {
+            storage: false, store: Default::default(), store_picked: None,
             view: View::Memory, sort: View::Memory, span: 120, picked: None, event: None, open: HashSet::new(), search: String::new(), searching: false, all_marked: false, past: None, present: 0, lag: 0, inspector: true, keep: false, choices: Vec::new(), question: None, asked: None, asked_at: None, settle: Duration::from_millis(500), note: None,
             dark: false, active: true, motion: true, mouse: None, pressed: None, scroll: 0.0, scroll_to: 0.0, order: Vec::new(), ordered_by: None, large: HashSet::new(), top: Vec::new(), top_at: (0, View::Memory, 0), colours: HashMap::new(), places: HashMap::new(), shares: HashMap::new(), gliding: HashSet::new(), last_frame: 0.0, passed: 0.0, moves: false, springs: HashMap::new(), lit: HashMap::new(), rose: None, rise: 1.0, reach: 100.0, marked: None, told: None,
             hits: Vec::new(), list: Rect::default(), list_height: 0.0, graph: Rect::default(), shapes: None, drawing: None, shown: Vec::new(), drawn: [0; 4],
@@ -561,6 +580,7 @@ impl Ui {
             Some(Hit::Graph) => self.look_back(world, x),
             Some(Hit::Search) => self.searching = true,
             Some(Hit::Row(id)) => self.pick(id),
+            Some(Hit::Place(id)) => self.store_picked = Some(id),
             _ => {}
         }
     }
@@ -618,7 +638,13 @@ impl Ui {
             Hit::Light(0) => return Some(Command::CloseWindow),
             Hit::Light(1) => return Some(Command::Minimize),
             Hit::Light(_) => return Some(Command::Zoom),
+            Hit::Storage => return self.show_storage(),
+            Hit::Place(_) => {}
+            Hit::Clean(id) => self.ask_clean(Some(&id)),
+            Hit::CleanAll => self.ask_clean(None),
+            Hit::Show(id) => return Some(Command::Show(id)),
             Hit::View(view) => {
+                self.leave_storage();
                 self.view = view;
                 self.sort = view;
                 self.scroll_to = 0.0;
@@ -645,7 +671,7 @@ impl Ui {
             Hit::Now => self.to_now(),
             Hit::Quit | Hit::Stop => return self.quit(world),
             Hit::Force => self.ask_force(world),
-            Hit::Yes => return self.question.take().map(|q| Command::End(q.id, q.keys)),
+            Hit::Yes => return self.question.take().map(|q| if q.clean.is_empty() { Command::End(q.id, q.keys) } else { Command::Clean(q.clean) }),
             Hit::No => self.question = None,
             Hit::Keep => {
                 self.keep = !self.keep;
@@ -667,6 +693,7 @@ impl Ui {
 
     /// Picks an app and shows it now, whatever was shown before.
     pub fn show_app(&mut self, id: &str) {
+        self.leave_storage();
         self.question = None;
         self.search.clear();
         self.to_now();
@@ -675,6 +702,7 @@ impl Ui {
     }
 
     pub fn show_event(&mut self, world: &World, at: i64) {
+        self.leave_storage();
         // The graph stays where it is, unless this happened after that.
         self.present = if self.present == 0 { world.points.back().map_or(at, |p| p.at) } else { self.present.max(at) };
         // One that is further back than the graph shows: show more.
@@ -686,9 +714,29 @@ impl Ui {
         self.event = Some(at);
     }
 
+    fn show_storage(&mut self) -> Option<Command> {
+        if self.storage {
+            return None;
+        }
+        self.storage = true;
+        self.to_now();
+        self.search.clear();
+        (self.scroll, self.scroll_to) = (0.0, 0.0);
+        Some(Command::LookAtDisk)
+    }
+
+    fn leave_storage(&mut self) {
+        if std::mem::take(&mut self.storage) {
+            self.search.clear();
+            (self.scroll, self.scroll_to) = (0.0, 0.0);
+            // The graph comes up again, as when the window opens.
+            (self.rose, self.present, self.lag) = (None, 0, 0);
+        }
+    }
+
     /// The picked app, if it may be closed.
     fn closable<'a>(&self, world: &'a World) -> Option<&'a Group> {
-        let id = self.picked.as_deref().filter(|_| self.past.is_none() && self.event.is_none())?;
+        let id = self.picked.as_deref().filter(|_| !self.storage && self.past.is_none() && self.event.is_none())?;
         // Not one that a search has put out of sight.
         world.groups.iter().find(|g| g.id == id).filter(|g| g.safe != Safe::Never && self.shown.iter().any(|l| l.id == g.id))
     }
@@ -697,7 +745,7 @@ impl Ui {
         let g = self.closable(world)?;
         if g.windows.is_empty() {
             // There is no window to ask, so it would end at once: that needs a question.
-            self.question = Some(Question { id: g.id.clone(), title: format!("Quit \u{201C}{}\u{201D}?", g.name), text: format!("It has no window that could ask you to save, so it ends at once. {}", g.why), yes: "Quit", keys: g.members.iter().map(|m| m.key).collect() });
+            self.question = Some(Question { id: g.id.clone(), title: format!("Quit \u{201C}{}\u{201D}?", g.name), text: format!("It has no window that could ask you to save, so it ends at once. {}", g.why), yes: "Quit", keys: g.members.iter().map(|m| m.key).collect(), clean: Vec::new() });
             return None;
         }
         Some(Command::Ask(g.id.clone()))
@@ -705,7 +753,7 @@ impl Ui {
 
     fn ask_force(&mut self, world: &World) {
         if let Some(g) = self.closable(world) {
-            self.question = Some(Question { id: g.id.clone(), title: format!("Force \u{201C}{}\u{201D} to quit?", g.name), text: "It ends at once. Anything you haven\u{2019}t saved in it is lost.".into(), yes: "Force Quit", keys: g.members.iter().map(|m| m.key).collect() });
+            self.question = Some(Question { id: g.id.clone(), title: format!("Force \u{201C}{}\u{201D} to quit?", g.name), text: "It ends at once. Anything you haven\u{2019}t saved in it is lost.".into(), yes: "Force Quit", keys: g.members.iter().map(|m| m.key).collect(), clean: Vec::new() });
         }
     }
 
@@ -740,7 +788,35 @@ impl Ui {
             }
             return None;
         }
+        if self.storage {
+            match key {
+                Key::Up | Key::Down | Key::First | Key::Last => {
+                    self.searching = false;
+                    let ids: Vec<String> = self.store.places.iter().map(|p| p.id.clone()).collect();
+                    let Some(last) = ids.len().checked_sub(1) else { return None };
+                    let at = self.store_picked.as_ref().and_then(|id| ids.iter().position(|i| i == id));
+                    let to = match (key, at) {
+                        (Key::First, _) | (Key::Down, None) => 0,
+                        (Key::Down, Some(i)) => (i + 1).min(last),
+                        (Key::Up, Some(i)) => i.saturating_sub(1),
+                        _ => last,
+                    };
+                    self.store_picked = Some(ids[to].clone());
+                    self.search.clear();
+                    let top = to as f32 * ROW;
+                    self.scroll_to = self.scroll_to.min(top).max(top + ROW + 36.0 - self.list.h);
+                    return None;
+                }
+                Key::Escape if !self.searching && self.search.is_empty() => {
+                    self.store_picked = None;
+                    return None;
+                }
+                Key::Left | Key::Right | Key::Delete if !self.searching => return None,
+                _ => {}
+            }
+        }
         match key {
+            Key::Storage => return self.show_storage(),
             Key::Escape => {
                 if self.searching || !self.search.is_empty() {
                     self.search.clear();
@@ -800,6 +876,7 @@ impl Ui {
                 }
             }
             Key::View(view) => {
+                self.leave_storage();
                 self.view = view;
                 self.sort = view;
             }
@@ -857,6 +934,7 @@ pub enum Key {
     All,
     Info,
     View(View),
+    Storage,
 }
 
 fn capital(text: &str) -> String {
@@ -1583,6 +1661,60 @@ mod tests {
         assert!(!t.paint(), "a small change is shown at once");
         t.world.cpu += 30.0;
         assert!(t.paint(), "a large one is shown as a movement");
+    }
+
+    /// Cleaning always asks first, and only for what may be cleaned.
+    #[test]
+    fn the_disk_is_cleaned_only_after_a_yes() {
+        let mut t = Try::new(1000.0, 900.0);
+        assert_eq!(t.click(Hit::Storage), Some(Command::LookAtDisk));
+        t.ui.store = crate::storage::demo();
+        t.paint();
+        assert_eq!(t.click(Hit::CleanAll), None);
+        let q = t.ui.question.clone().unwrap();
+        assert_eq!(q.clean, ["build:a", "build:b", "temp", "npm", "web:chrome"]);
+        t.click(Hit::No);
+        assert_eq!(t.ui.question, None);
+        t.click(Hit::Clean("bin".into()));
+        assert_eq!(t.click(Hit::Yes), Some(Command::Clean(vec!["bin".into()])));
+        // What is yours has no button that deletes it, and asking for it does nothing.
+        for id in ["backups", "files", "apps", "rest"] {
+            assert!(!t.ui.hits.iter().any(|(_, h)| *h == Hit::Clean(id.into())));
+            t.ui.ask_clean(Some(id));
+            assert_eq!(t.ui.question, None);
+        }
+        assert_eq!(t.click(Hit::Show("backups".into())), Some(Command::Show("backups".into())));
+        // An app that was picked before can't be quit from here.
+        t.ui.picked = Some("offhand".into());
+        assert_eq!(t.ui.key(&t.world, Key::Delete), None);
+        assert_eq!(t.ui.question, None);
+        t.click(Hit::View(View::Memory));
+        assert!(!t.ui.storage && t.find(&Hit::Graph).is_some());
+    }
+
+    #[test]
+    fn the_disk_fits_at_every_size() {
+        for (w, h) in [(600.0, 440.0), (760.0, 600.0), (1000.0, 720.0), (1600.0, 1000.0)] {
+            for full in [false, true] {
+                let mut t = Try::new(w, h);
+                t.click(Hit::Storage);
+                if full {
+                    t.ui.store = crate::storage::demo();
+                    t.paint();
+                    t.ui.key(&t.world, Key::Last);
+                    t.paint();
+                    let (at, last) = (t.ui.scroll_to, t.ui.store.places.len() as f32 * ROW);
+                    assert!(last <= at + t.ui.list.h, "the picked one is out of sight at {w}");
+                }
+                for (r, hit) in &t.ui.hits {
+                    assert!(r.x >= -0.5 && r.right() <= w + 0.5 && r.y >= -0.5 && r.bottom() <= h + 0.5, "{hit:?} is outside at {w} x {h}: {r:?}");
+                }
+                t.ui.motion = true;
+                assert!(!t.ui.glides());
+                for _ in 0..60 { t.paint(); }
+                assert!(!t.paint(), "it never comes to rest");
+            }
+        }
     }
 
     /// An app can be picked by its part of the bar, and by its name below it.
