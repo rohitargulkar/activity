@@ -42,7 +42,7 @@ fn main() {
         unsafe {
             let _ = windows::Win32::System::Console::AttachConsole(windows::Win32::System::Console::ATTACH_PARENT_PROCESS);
         }
-        storage::list();
+        storage::list(has("--all"));
     } else if let Some(i) = args.iter().position(|a| a == "--profile") {
         let _ = profile::run(args.get(i + 1).map_or("profile.txt", String::as_str));
     } else if has("--shot") {

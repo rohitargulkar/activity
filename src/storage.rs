@@ -57,9 +57,26 @@ pub struct Place {
     pub bytes: u64,
     pub files: u64,
     pub cleaning: bool,
+    /// Why it couldn't be cleaned, or what is still in it.
+    pub note: String,
+    /// The largest things in it, and how many others there are and how large those are together.
+    pub parts: Vec<Part>,
+    pub more: (usize, u64),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Part {
+    pub name: String,
+    pub path: PathBuf,
+    pub bytes: u64,
 }
 
 impl Place {
+    /// How many lines tell what is in it.
+    pub fn rows(&self) -> usize {
+        if self.parts.is_empty() { 1 } else { self.parts.len() + (self.more.0 > 0) as usize }
+    }
+
     pub fn cleans(&self) -> bool {
         matches!(self.how, How::Empty | How::Old | How::Build | How::Bin)
     }
@@ -126,6 +143,11 @@ fn is_link(m: &Metadata) -> bool {
 
 /// Goes through all files under a folder, without following links.
 fn walk(root: &Path, each: &mut dyn FnMut(&Path, &Metadata)) {
+    walk_but(root, &[], each);
+}
+
+/// The same, but not into some folders.
+fn walk_but(root: &Path, not: &[PathBuf], each: &mut dyn FnMut(&Path, &Metadata)) {
     let mut open = vec![root.to_path_buf()];
     while let Some(folder) = open.pop() {
         for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
@@ -133,7 +155,12 @@ fn walk(root: &Path, each: &mut dyn FnMut(&Path, &Metadata)) {
             if is_link(&m) {
                 continue;
             }
-            if m.is_dir() { open.push(entry.path()) } else { each(&entry.path(), &m) }
+            let path = entry.path();
+            if !m.is_dir() {
+                each(&path, &m);
+            } else if !not.contains(&path) {
+                open.push(path);
+            }
         }
     }
 }
@@ -142,7 +169,7 @@ fn walk(root: &Path, each: &mut dyn FnMut(&Path, &Metadata)) {
 /// does what it needs to run: something may start it later.
 fn is_finished(file: &Path) -> bool {
     let mut inside = file.ancestors().skip(1).take_while(|p| !p.join("CACHEDIR.TAG").is_file()).filter_map(Path::file_name);
-    !inside.any(|p| ["deps", "build", "incremental", ".fingerprint", "examples"].iter().any(|n| p.eq_ignore_ascii_case(n)))
+    !inside.any(|p| PARTS.iter().any(|n| p.eq_ignore_ascii_case(n)))
 }
 
 /// What is in the temporary folder that nobody has changed for a while. A folder counts as a whole:
@@ -166,21 +193,34 @@ fn old_ones(temp: &Path, now: SystemTime) -> Vec<PathBuf> {
     found
 }
 
-fn measure(p: &mut Place) {
+/// How large it is, and what in it is largest.
+/// `not` is counted elsewhere.
+fn measure(p: &mut Place, not: &[PathBuf]) {
     (p.bytes, p.files) = (0, 0);
+    let mut parts: HashMap<PathBuf, u64> = HashMap::new();
     match p.how {
         How::Bin => (p.bytes, p.files) = bin(),
         How::Nothing => {}
         how => {
-            let mut add = |file: &Path, m: &Metadata| {
-                if how != How::Build || !is_finished(file) {
+            let many = p.roots.len() > 1 && how == How::Empty;
+            for root in &p.roots {
+                let mut add = |file: &Path, m: &Metadata| {
+                    if how == How::Build && is_finished(file) {
+                        return;
+                    }
                     p.bytes += m.len();
                     p.files += 1;
-                }
-            };
-            for root in &p.roots {
+                    let part = if many {
+                        root.clone()
+                    } else {
+                        // What lies right in it. A build has one more level: for tests, and for use.
+                        let inside = file.strip_prefix(root).unwrap_or(file).components();
+                        root.join(inside.take(if how == How::Build { 2 } else { 1 }).collect::<PathBuf>())
+                    };
+                    *parts.entry(part).or_default() += m.len();
+                };
                 if how != How::Old {
-                    walk(root, &mut add);
+                    walk_but(root, not, &mut add);
                     continue;
                 }
                 for old in old_ones(root, SystemTime::now()) {
@@ -192,6 +232,24 @@ fn measure(p: &mut Place) {
                 }
             }
         }
+    }
+    p.keep_parts(parts);
+}
+
+/// How many parts of a place are named.
+const NAMED: usize = 12;
+
+impl Place {
+    fn keep_parts(&mut self, parts: HashMap<PathBuf, u64>) {
+        let mut parts: Vec<(PathBuf, u64)> = parts.into_iter().collect();
+        parts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        self.more = (parts.len().saturating_sub(NAMED), parts.iter().skip(NAMED).map(|(_, b)| b).sum());
+        parts.truncate(NAMED);
+        let short = |path: &Path| match (self.how, self.roots.iter().find_map(|r| path.strip_prefix(r).ok())) {
+            (_, Some(inside)) if !inside.as_os_str().is_empty() => inside.display().to_string(),
+            _ => path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().to_string()),
+        };
+        self.parts = parts.into_iter().map(|(path, bytes)| Part { name: short(&path), path, bytes }).collect();
     }
 }
 
@@ -226,6 +284,32 @@ fn runs(names: &[&str]) -> bool {
     !names.is_empty() && sample::processes(&mut Vec::new()).iter().any(|p| names.iter().any(|n| p.exe.eq_ignore_ascii_case(n)))
 }
 
+/// Takes the locks with which Cargo keeps two builds out of the same folder. Another project may
+/// build on: only this one must not.
+fn hold(target: &Path) -> Result<Vec<std::fs::File>, String> {
+    let mut held = Vec::new();
+    let mut open = vec![(target.to_path_buf(), 0)];
+    while let Some((folder, deep)) = open.pop() {
+        for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+            let (path, Ok(m)) = (entry.path(), entry.metadata()) else { continue };
+            let name = entry.file_name().to_string_lossy().to_string();
+            if m.is_dir() && !is_link(&m) && deep < 2 && !PARTS.contains(&name.as_str()) {
+                open.push((path, deep + 1));
+            } else if m.is_file() && name.starts_with(".cargo") && name.ends_with("lock") {
+                let file = std::fs::OpenOptions::new().read(true).write(true).open(&path).map_err(|_| BUILDS.to_string())?;
+                file.try_lock().map_err(|_| BUILDS.to_string())?;
+                held.push(file);
+            }
+        }
+    }
+    // Without a lock nobody can say whose build it is.
+    if held.is_empty() && runs(RUST.0) { Err(RUST.1.into()) } else { Ok(held) }
+}
+
+const BUILDS: &str = "This project is being built right now. Try again when that is done.";
+/// What Cargo keeps to itself in the folder of a build.
+const PARTS: [&str; 5] = ["deps", "build", "incremental", ".fingerprint", "examples"];
+
 /// Cleans one place. Gives back how much that freed, or why it didn't do it.
 fn clean(home: &Home, p: &Place) -> Result<u64, String> {
     if !p.cleans() || p.safe == Safe::Never {
@@ -241,6 +325,8 @@ fn clean(home: &Home, p: &Place) -> Result<u64, String> {
         let before = bin().0;
         return unsafe { SHEmptyRecycleBinW(None, None, SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND) }.map(|()| before.saturating_sub(bin().0)).map_err(|_| "Windows couldn\u{2019}t empty the Recycle Bin.".into());
     }
+    // While this is held, a build that starts now waits instead of losing its files.
+    let _held = if p.how == How::Build { hold(&p.roots[0])? } else { Vec::new() };
     let mut freed = 0;
     for root in p.roots.iter().filter(|r| home.allows(r)) {
         freed += match p.how {
@@ -272,7 +358,7 @@ fn places(home: &Home) -> Vec<Place> {
     let mut add = |id: &str, name: &str, about: &str, safe, how, roots: Vec<PathBuf>, busy, what: &str, why: &str| {
         let roots: Vec<PathBuf> = roots.into_iter().filter(|r| r.is_dir()).collect();
         if !roots.is_empty() || how == How::Bin && home.real {
-            all.push(Place { id: id.into(), name: name.into(), about: about.into(), what: what.into(), why: why.into(), safe, how, roots, busy, bytes: 0, files: 0, cleaning: false });
+            all.push(Place { id: id.into(), name: name.into(), about: about.into(), what: what.into(), why: why.into(), safe, how, roots, busy, bytes: 0, files: 0, cleaning: false, note: String::new(), parts: Vec::new(), more: (0, 0) });
         }
     };
     let (user, local) = (&home.user, &home.local);
@@ -280,7 +366,7 @@ fn places(home: &Home) -> Vec<Place> {
     let (builds, modules) = left_by_tools(&projects);
     for root in &builds {
         let name = root.strip_prefix(&projects).ok().and_then(|p| p.components().next()).map_or("a project".into(), |p| p.as_os_str().to_string_lossy().to_string());
-        add(&format!("build:{}", root.display()), &format!("Build files of {name}"), "Left by Rust", Safe::Yes, How::Build, vec![root.clone()], RUST, "What Rust keeps so that the next build is quicker. Your code isn\u{2019}t in it.", "The next build takes longer once. Finished programs stay.");
+        add(&format!("build:{}", root.display()), &format!("Build files of {name}"), "Left by Rust", Safe::Yes, How::Build, vec![root.clone()], NONE, "What Rust keeps so that the next build is quicker. Your code isn\u{2019}t in it.", "The next build takes longer once. Finished programs stay.");
     }
     for root in &modules {
         let name = root.parent().and_then(Path::file_name).map_or("a project".into(), |p| p.to_string_lossy().to_string());
@@ -320,8 +406,8 @@ fn left_by_tools(projects: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
                 continue;
             }
             let name = entry.file_name().to_string_lossy().to_lowercase();
-            // Cargo marks its folder, and what it builds lies beside it.
-            if name == "target" && path.join("CACHEDIR.TAG").is_file() && folder.join("Cargo.toml").is_file() {
+            // Cargo marks its folder, and what it builds mostly lies beside it.
+            if name == "target" && path.join("CACHEDIR.TAG").is_file() && (folder.join("Cargo.toml").is_file() || path.join(".rustc_info.json").is_file()) {
                 builds.push(path);
             } else if name == "node_modules" && folder.join("package.json").is_file() {
                 modules.push(path);
@@ -339,27 +425,42 @@ fn disk(home: &Home) -> (u64, u64) {
     (total, free)
 }
 
-/// Does the jobs one after the other, and tells how it stands after every step.
+/// Does the jobs one after the other, and tells how it stands after every step. Cleaning doesn't
+/// wait until everything is measured.
 pub fn work(home: &Home, jobs: std::sync::mpsc::Receiver<Job>, tell: impl Fn(Store)) {
     let mut store = Store::default();
-    let mut known: HashMap<String, (u64, u64)> = HashMap::new();
+    let mut inside = None;
     while let Ok(job) = jobs.recv() {
         match job {
+            Job::Clean(ids) => clean_all(home, &mut store, ids, &tell),
             Job::Look => {
-                store.looking = true;
+                // Only the first time there is nothing to show meanwhile.
+                store.looking = store.places.is_empty();
                 (store.total, store.free) = disk(home);
                 let all = places(home);
-                // What was measured before stays in sight until it is measured again.
                 store.places.retain(|p| p.id == "rest" || all.iter().any(|n| n.id == p.id));
                 tell(store.clone());
+                // What tools left in projects is counted on its own.
+                let mut left = Vec::new();
+                // To be cleaned, but not found yet.
+                let mut later = Vec::new();
                 for mut p in all {
-                    measure(&mut p);
-                    known.insert(p.id.clone(), (p.bytes, p.files));
-                    if p.id == "projects" {
-                        // They are counted on their own.
-                        for (_, (bytes, files)) in known.iter().filter(|(id, _)| id.starts_with("build:") || id.starts_with("node:")) {
-                            (p.bytes, p.files) = (p.bytes.saturating_sub(*bytes), p.files.saturating_sub(*files));
+                    while let Ok(job) = jobs.try_recv() {
+                        if let Job::Clean(ids) = job {
+                            let (known, unknown): (Vec<String>, Vec<String>) = ids.into_iter().partition(|id| store.places.iter().any(|p| p.id == *id));
+                            later.extend(unknown);
+                            if !known.is_empty() {
+                                clean_all(home, &mut store, known, &tell);
+                            }
                         }
+                    }
+                    if p.id.starts_with("build:") || p.id.starts_with("node:") {
+                        left.extend(p.roots.clone());
+                    }
+                    let not: &[PathBuf] = if p.id == "projects" { &left } else { &[] };
+                    measure(&mut p, not);
+                    if let Some(old) = store.places.iter().find(|o| o.id == p.id) {
+                        p.note = old.note.clone();
                     }
                     store.places.retain(|o| o.id != p.id);
                     if p.bytes >= MB {
@@ -369,35 +470,103 @@ pub fn work(home: &Home, jobs: std::sync::mpsc::Receiver<Job>, tell: impl Fn(Sto
                     tell(store.clone());
                 }
                 store.looking = false;
+                (store.total, store.free) = disk(home);
                 rest(&mut store);
                 tell(store.clone());
-            }
-            Job::Clean(ids) => {
-                let (mut freed, mut why) = (0, Vec::new());
-                store.said.clear();
-                store.places.iter_mut().filter(|p| ids.contains(&p.id)).for_each(|p| p.cleaning = true);
-                tell(store.clone());
-                for id in ids {
-                    let Some(i) = store.places.iter().position(|p| p.id == id) else { continue };
-                    match clean(home, &store.places[i]) {
-                        Ok(n) => freed += n,
-                        Err(e) if why.contains(&e) => {}
-                        Err(e) => why.push(e),
-                    }
-                    measure(&mut store.places[i]);
-                    store.places[i].cleaning = false;
-                    if store.places[i].bytes < MB {
-                        store.places.remove(i);
-                    }
-                    (store.total, store.free) = disk(home);
-                    tell(store.clone());
+                if !later.is_empty() {
+                    clean_all(home, &mut store, later, &tell);
                 }
-                let mut said = vec![if freed > 0 { format!("Freed {}.", crate::words::memory(freed)) } else if why.is_empty() { "Nothing could be deleted. It is all in use.".into() } else { String::new() }];
-                said.extend(why);
-                store.said = said.join(" ").trim().to_string();
-                rest(&mut store);
-                tell(store.clone());
+                // This one takes the longest and hardly changes.
+                if home.real && inside.is_none_or(|at: std::time::Instant| at.elapsed() > Duration::from_secs(900)) {
+                    measure_rest(home, &mut store);
+                    tell(store.clone());
+                    inside = Some(std::time::Instant::now());
+                }
             }
+        }
+    }
+}
+
+fn clean_all(home: &Home, store: &mut Store, ids: Vec<String>, tell: &impl Fn(Store)) {
+    let (mut freed, mut kept) = (0, 0);
+    store.said.clear();
+    for p in store.places.iter_mut().filter(|p| ids.contains(&p.id)) {
+        p.cleaning = true;
+        p.note.clear();
+    }
+    tell(store.clone());
+    for id in ids {
+        let Some(i) = store.places.iter().position(|p| p.id == id) else { continue };
+        let done = clean(home, &store.places[i]);
+        let p = &mut store.places[i];
+        measure(p, &[]);
+        p.cleaning = false;
+        match done {
+            Ok(n) => {
+                freed += n;
+                if p.bytes >= MB {
+                    p.note = "A program is using what is left.".into();
+                }
+            }
+            Err(why) => {
+                kept += 1;
+                p.note = why;
+            }
+        }
+        if store.places[i].bytes < MB {
+            store.places.remove(i);
+        }
+        (store.total, store.free) = disk(home);
+        rest(store);
+        tell(store.clone());
+    }
+    let mut said = if freed > 0 { format!("Freed {}.", crate::words::memory(freed)) } else { "Nothing was cleaned.".into() };
+    if kept > 0 {
+        said += &format!(" {} could not be cleaned: the reason stands on it.", crate::words::count(kept, "thing"));
+    }
+    store.said = said;
+    tell(store.clone());
+}
+
+/// What the largest part of a disk is that nobody can clean here: Windows and the data of programs.
+fn measure_rest(home: &Home, store: &mut Store) {
+    let mut parts: HashMap<PathBuf, u64> = HashMap::new();
+    let counted: Vec<PathBuf> = store.places.iter().flat_map(|p| p.roots.clone()).collect();
+    let mut add = |path: PathBuf| {
+        let mut bytes = 0;
+        walk(&path, &mut |file, m| if !counted.iter().any(|c| file.starts_with(c)) { bytes += m.len() });
+        parts.insert(path, bytes);
+    };
+    let drive = PathBuf::from(home.user.components().take(2).collect::<PathBuf>());
+    let roaming = home.user.join(r"AppData\Roaming");
+    [drive.join("Windows"), drive.join("ProgramData"), home.local.clone(), roaming].into_iter().for_each(&mut add);
+    for entry in std::fs::read_dir(&drive).into_iter().flatten().flatten() {
+        // Memory that Windows puts on the disk, for sleep and for when it runs short.
+        if let Ok(m) = entry.metadata() && m.is_file() {
+            parts.insert(entry.path(), m.len());
+        }
+    }
+    if let Some(p) = store.places.iter_mut().find(|p| p.id == "rest") {
+        parts.retain(|_, b| *b >= 10 * MB);
+        let known: u64 = parts.values().sum();
+        if p.bytes > known + 100 * MB {
+            parts.insert(drive.clone(), p.bytes - known);
+        }
+        p.keep_parts(parts);
+        for part in &mut p.parts {
+            if part.path == drive {
+                part.name = "What Windows hides, such as restore points".into();
+                continue;
+            }
+            part.name = match part.name.to_lowercase().as_str() {
+                "windows" => "Windows itself".into(),
+                "programdata" => "Data that all users share".into(),
+                "local" => "Data of your programs".into(),
+                "roaming" => "Settings of your programs".into(),
+                "hiberfil.sys" => "Memory kept for sleep".into(),
+                "pagefile.sys" | "swapfile.sys" => format!("Memory put on the disk ({})", part.name),
+                _ => part.name.clone(),
+            };
         }
     }
 }
@@ -409,15 +578,15 @@ fn sort(store: &mut Store) {
 
 /// What is left when all the others are counted: Windows, and what programs keep.
 fn rest(store: &mut Store) {
-    store.places.retain(|p| p.id != "rest");
+    let known = store.places.iter().position(|p| p.id == "rest").map(|i| store.places.remove(i));
     let counted: u64 = store.places.iter().map(|p| p.bytes).sum();
     let bytes = store.total.saturating_sub(store.free).saturating_sub(counted);
-    store.places.push(Place { id: "rest".into(), name: "Windows and the rest".into(), about: "Windows, and what programs keep".into(), what: "Windows itself, its updates, and the data of programs.".into(), why: "Windows needs it. It cleans up its own files in Settings, under Storage.".into(), safe: Safe::Never, how: How::Nothing, roots: Vec::new(), busy: NONE, bytes, files: 0, cleaning: false });
+    store.places.push(Place { id: "rest".into(), name: "Windows and the rest".into(), about: "Windows, and what programs keep".into(), what: "Windows itself, its updates, and the data of programs.".into(), why: "Windows needs it. It cleans up its own files in Settings, under Storage.".into(), safe: Safe::Never, how: How::Nothing, roots: Vec::new(), busy: NONE, bytes, files: 0, cleaning: false, note: String::new(), parts: known.map_or_else(Vec::new, |k| k.parts), more: (0, 0) });
     sort(store);
 }
 
 /// Writes what was found, for tests and for asking from a terminal.
-pub fn list() {
+pub fn list(all: bool) {
     let Some(home) = Home::new() else { return };
     let (ask, asked) = std::sync::mpsc::channel();
     let _ = ask.send(Job::Look);
@@ -428,6 +597,9 @@ pub fn list() {
             println!("{} free of {}. Looking took {:.1} s.", crate::words::memory(s.free), crate::words::memory(s.total), start.elapsed().as_secs_f64());
             for p in &s.places {
                 println!("{:>9} {:>7} files  {:?} {:?}  {} | {}", crate::words::memory(p.bytes), p.files, p.safe, p.how, p.name, p.roots.iter().map(|r| r.display().to_string()).collect::<Vec<_>>().join(" ; "));
+                for part in p.parts.iter().filter(|_| all) {
+                    println!("{:>30}  {}", crate::words::memory(part.bytes), part.name);
+                }
             }
         }
     });
@@ -436,7 +608,7 @@ pub fn list() {
 /// A made-up disk, to draw and test with.
 pub fn demo() -> Store {
     const GB: u64 = 1 << 30;
-    let place = |id: &str, name: &str, about: &str, safe, how, tenths: u64, files, why: &str| Place { id: id.into(), name: name.into(), about: about.into(), what: "What Rust keeps so that the next build is quicker. Your code isn\u{2019}t in it.".into(), why: why.into(), safe, how, roots: vec![PathBuf::from(r"C:\Users\you\Projects\my-website\target")], busy: NONE, bytes: tenths * GB / 10, files, cleaning: false };
+    let place = |id: &str, name: &str, about: &str, safe, how, tenths: u64, files, why: &str| Place { id: id.into(), name: name.into(), about: about.into(), what: "What Rust keeps so that the next build is quicker. Your code isn\u{2019}t in it.".into(), why: why.into(), safe, how, roots: vec![PathBuf::from(r"C:\Users\you\Projects\my-website\target")], busy: NONE, bytes: tenths * GB / 10, files, cleaning: false, note: String::new(), parts: [("debug\\deps", 5), ("debug\\incremental", 3), ("release\\deps", 2)].iter().map(|(n, k)| Part { name: (*n).into(), path: PathBuf::from(n), bytes: tenths * GB * k / 100 }).collect(), more: (9, tenths * GB / 200) };
     let mut store = Store { total: 952 * GB, free: 799 * GB, looking: false, said: String::new(), places: vec![
         place("build:a", "Build files of my-website", "Left by Rust", Safe::Yes, How::Build, 71, 8790, "The next build takes longer once. Finished programs stay."),
         place("build:b", "Build files of garden", "Left by Rust", Safe::Yes, How::Build, 23, 3111, "The next build takes longer once. Finished programs stay."),
@@ -501,6 +673,7 @@ mod tests {
         put(&home, r"Projects\site\Cargo.toml", 10);
         put(&home, r"Projects\site\target\CACHEDIR.TAG", 10);
         let left = put(&home, r"Projects\site\target\debug\deps\a.rlib", BIG);
+        put(&home, r"Projects\site\target\debug\.cargo-lock", 0);
         let program = put(&home, r"Projects\site\target\release\site.exe", BIG);
         let beside = put(&home, r"Projects\site\target\release\data\words.txt", BIG);
         // A folder with that name that Cargo didn't make.
@@ -513,7 +686,7 @@ mod tests {
         let easy: Vec<&str> = seen.easy().map(|p| p.name.as_str()).collect();
         assert!(easy.contains(&"Build files of site") && easy.contains(&"npm downloads") && easy.len() == 2, "{easy:?}");
         let mine_shown = seen.places.iter().find(|p| p.id == "projects").unwrap();
-        assert!(mine_shown.bytes >= 3 * BIG as u64 - 100 && !mine_shown.cleans());
+        assert!(mine_shown.bytes >= 2 * BIG as u64 && mine_shown.bytes < 3 * BIG as u64 && !mine_shown.cleans(), "build files are counted on their own");
         // Everything at once, also what must be refused. Without the check for builds: others may build now.
         for p in places(&home) {
             let _ = clean(&home, &Place { busy: NONE, ..p });
@@ -540,6 +713,44 @@ mod tests {
         assert!(!old.exists() && !single.exists() && new.exists() && beside.exists(), "a folder with something new stays whole");
         assert!(!home.temp.join("old").exists() && home.temp.exists());
         assert!(!seen.places.iter().any(|p| p.id == "temp"), "nothing is left to clean");
+        let _ = std::fs::remove_dir_all(&home.user);
+    }
+
+    /// Another project may build on. This one must not, and the line says so.
+    #[test]
+    fn only_its_own_build_is_in_the_way() {
+        let home = pc("lock");
+        for name in ["one", "two"] {
+            put(&home, &format!(r"Projects\{name}\Cargo.toml"), 10);
+            put(&home, &format!(r"Projects\{name}\target\CACHEDIR.TAG"), 10);
+            put(&home, &format!(r"Projects\{name}\target\debug\.cargo-lock"), 0);
+            put(&home, &format!(r"Projects\{name}\target\debug\deps\a.rlib"), BIG);
+        }
+        let lock = std::fs::File::open(home.user.join(r"Projects\one\target\debug\.cargo-lock")).unwrap();
+        lock.lock().unwrap();
+        let ids: Vec<String> = places(&home).into_iter().filter(|p| p.how == How::Build).map(|p| p.id).collect();
+        let seen = after(&home, vec![Job::Look, Job::Clean(ids.clone())]);
+        let left: Vec<&Place> = seen.places.iter().filter(|p| p.how == How::Build).collect();
+        assert_eq!(left.iter().map(|p| (p.name.as_str(), p.note.as_str(), p.cleaning)).collect::<Vec<_>>(), [("Build files of one", BUILDS, false)]);
+        assert!(seen.said.starts_with("Freed 2 MB. 1 thing could not"), "{}", seen.said);
+        assert_eq!(left[0].parts.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), [r"debug\deps"]);
+        drop(lock);
+        let seen = after(&home, vec![Job::Look, Job::Clean(ids)]);
+        assert!(!seen.places.iter().any(|p| p.how == How::Build));
+        let _ = std::fs::remove_dir_all(&home.user);
+    }
+
+    #[test]
+    fn the_largest_parts_are_named() {
+        let home = pc("parts");
+        for i in 1..=15 {
+            put(&home, &format!(r"My Files\folder {i}\deep\a.bin"), i << 20);
+        }
+        let seen = after(&home, vec![Job::Look]);
+        let p = seen.places.iter().find(|p| p.id == "files").unwrap();
+        assert_eq!((p.parts.len(), p.parts[0].name.as_str(), p.parts[0].bytes), (12, "folder 15", 15 * MB));
+        assert_eq!(p.more, (3, 6 * MB));
+        assert_eq!(p.parts.iter().map(|p| p.bytes).sum::<u64>() + p.more.1, p.bytes);
         let _ = std::fs::remove_dir_all(&home.user);
     }
 

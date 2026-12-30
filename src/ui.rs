@@ -47,6 +47,9 @@ pub enum Hit {
     /// The tab about the disk, and what can be done in it.
     Storage,
     Place(String),
+    /// The triangle of a place, and something in it.
+    Unfold(String),
+    Open(std::path::PathBuf),
     Clean(String),
     CleanAll,
     Show(String),
@@ -95,6 +98,8 @@ pub enum Command {
     Clean(Vec<String>),
     /// Open this place in Explorer.
     Show(String),
+    /// Show this file or folder in Explorer.
+    Open(std::path::PathBuf),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -228,6 +233,9 @@ pub struct Ui {
     pub storage: bool,
     pub store: crate::storage::Store,
     pub store_picked: Option<String>,
+    store_open: HashSet<String>,
+    /// The line that has the mark, and where it was.
+    store_marked: Option<(String, f32)>,
     pub view: View,
     pub sort: View,
     pub span: usize,
@@ -308,7 +316,7 @@ pub struct Ui {
 impl Default for Ui {
     fn default() -> Self {
         Ui {
-            storage: false, store: Default::default(), store_picked: None,
+            storage: false, store: Default::default(), store_picked: None, store_open: HashSet::new(), store_marked: None,
             view: View::Memory, sort: View::Memory, span: 120, picked: None, event: None, open: HashSet::new(), search: String::new(), searching: false, all_marked: false, past: None, present: 0, lag: 0, inspector: true, keep: false, choices: Vec::new(), question: None, asked: None, asked_at: None, settle: Duration::from_millis(500), note: None,
             dark: false, active: true, motion: true, mouse: None, pressed: None, scroll: 0.0, scroll_to: 0.0, order: Vec::new(), ordered_by: None, large: HashSet::new(), top: Vec::new(), top_at: (0, View::Memory, 0), colours: HashMap::new(), places: HashMap::new(), shares: HashMap::new(), gliding: HashSet::new(), last_frame: 0.0, passed: 0.0, moves: false, springs: HashMap::new(), lit: HashMap::new(), rose: None, rise: 1.0, reach: 100.0, marked: None, told: None,
             hits: Vec::new(), list: Rect::default(), list_height: 0.0, graph: Rect::default(), shapes: None, drawing: None, shown: Vec::new(), drawn: [0; 4],
@@ -640,6 +648,12 @@ impl Ui {
             Hit::Light(_) => return Some(Command::Zoom),
             Hit::Storage => return self.show_storage(),
             Hit::Place(_) => {}
+            Hit::Unfold(id) => {
+                if !self.store_open.remove(&id) {
+                    self.store_open.insert(id);
+                }
+            }
+            Hit::Open(path) => return Some(Command::Open(path)),
             Hit::Clean(id) => self.ask_clean(Some(&id)),
             Hit::CleanAll => self.ask_clean(None),
             Hit::Show(id) => return Some(Command::Show(id)),
@@ -671,7 +685,11 @@ impl Ui {
             Hit::Now => self.to_now(),
             Hit::Quit | Hit::Stop => return self.quit(world),
             Hit::Force => self.ask_force(world),
-            Hit::Yes => return self.question.take().map(|q| if q.clean.is_empty() { Command::End(q.id, q.keys) } else { Command::Clean(q.clean) }),
+            Hit::Yes => return self.question.take().map(|q| {
+                // It shows at once that something happens.
+                self.store.places.iter_mut().filter(|p| q.clean.contains(&p.id)).for_each(|p| (p.cleaning, p.note) = (true, String::new()));
+                q
+            }).map(|q| if q.clean.is_empty() { Command::End(q.id, q.keys) } else { Command::Clean(q.clean) }),
             Hit::No => self.question = None,
             Hit::Keep => {
                 self.keep = !self.keep;
@@ -803,7 +821,8 @@ impl Ui {
                     };
                     self.store_picked = Some(ids[to].clone());
                     self.search.clear();
-                    let top = to as f32 * ROW;
+                    let open = |id: &String| self.store.places.iter().find(|p| p.id == *id && self.store_open.contains(id)).map_or(0, |p| p.rows());
+                    let top = to as f32 * ROW + ids[..to].iter().map(open).sum::<usize>() as f32 * PART;
                     self.scroll_to = self.scroll_to.min(top).max(top + ROW + 36.0 - self.list.h);
                     return None;
                 }
@@ -811,7 +830,13 @@ impl Ui {
                     self.store_picked = None;
                     return None;
                 }
-                Key::Left | Key::Right | Key::Delete if !self.searching => return None,
+                Key::Left | Key::Right if !self.searching => {
+                    if let Some(id) = self.store_picked.clone() {
+                        if key == Key::Right { self.store_open.insert(id); } else { self.store_open.remove(&id); }
+                    }
+                    return None;
+                }
+                Key::Delete if !self.searching => return None,
                 _ => {}
             }
         }
@@ -1684,6 +1709,11 @@ mod tests {
             assert_eq!(t.ui.question, None);
         }
         assert_eq!(t.click(Hit::Show("backups".into())), Some(Command::Show("backups".into())));
+        // The triangle shows what is in it, and that can be shown in Explorer.
+        t.click(Hit::Unfold("build:a".into()));
+        let first = t.ui.store.places[0].parts[0].path.clone();
+        t.ui.moved(&t.world, 0.0, 0.0);
+        assert_eq!(t.click(Hit::Open(first.clone())), Some(Command::Open(first)));
         // An app that was picked before can't be quit from here.
         t.ui.picked = Some("offhand".into());
         assert_eq!(t.ui.key(&t.world, Key::Delete), None);
@@ -1701,9 +1731,14 @@ mod tests {
                 if full {
                     t.ui.store = crate::storage::demo();
                     t.paint();
+                    t.ui.key(&t.world, Key::First);
+                    t.ui.key(&t.world, Key::Right);
+                    t.paint();
                     t.ui.key(&t.world, Key::Last);
                     t.paint();
-                    let (at, last) = (t.ui.scroll_to, t.ui.store.places.len() as f32 * ROW);
+                    let (at, last) = (t.ui.scroll_to, t.ui.store.places.len() as f32 * ROW + 4.0 * PART);
+                    t.ui.wheel(0.0);
+                    t.paint();
                     assert!(last <= at + t.ui.list.h, "the picked one is out of sight at {w}");
                 }
                 for (r, hit) in &t.ui.hits {

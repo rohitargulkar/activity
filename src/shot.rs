@@ -55,6 +55,10 @@ pub fn run(args: &[String]) -> windows::core::Result<()> {
     }
     if has("--storage") {
         (ui.storage, ui.store, ui.store_picked) = (true, crate::storage::demo(), value("--place"));
+        if has("--unfold") {
+            ui.key(&world, Key::Right);
+            ui.store.places[2].note = "This project is being built right now. Try again when that is done.".into();
+        }
     }
     if has("--choices") {
         ui.keep = true;

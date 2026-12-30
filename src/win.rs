@@ -274,6 +274,10 @@ impl App {
         self.count(1, began);
         self.battery = sample::battery().0;
         self.stale = true;
+        // The tab about the disk keeps up by itself while it is looked at.
+        if self.ui.storage && self.disk_at.is_some_and(|at| at.elapsed() > Duration::from_secs(60)) && self.visible() {
+            self.on_disk(Job::Look);
+        }
         let now = sample::now();
         // Windows that were there for a moment only.
         let opened = std::mem::take(&mut self.opened);
@@ -437,12 +441,12 @@ impl App {
             self.disk = Some((ask, told));
         }
         if matches!(job, Job::Look) {
-            // Not again for a while: it reads much.
-            if self.disk_at.is_some_and(|at| at.elapsed() < Duration::from_secs(300)) {
+            // Not twice at once: it reads much.
+            if self.disk_at.is_some_and(|at| at.elapsed() < Duration::from_secs(10)) {
                 return;
             }
             self.disk_at = Some(Instant::now());
-            self.ui.store.looking = true;
+            self.ui.store.looking = self.ui.store.places.is_empty();
         }
         if let Some((ask, _)) = &self.disk {
             let _ = ask.send(job);
@@ -573,7 +577,7 @@ fn come(window: HWND) {
 /// with messages at once.
 fn carry_out(window: HWND, command: Option<Command>) {
     let Some(command) = command else { return };
-    if matches!(command, Command::Ask(_) | Command::End(..) | Command::Keep(_) | Command::Forget(_) | Command::Clean(_) | Command::Show(_)) && with(|a| a.demo) != Some(false) {
+    if matches!(command, Command::Ask(_) | Command::End(..) | Command::Keep(_) | Command::Forget(_) | Command::Clean(_) | Command::Show(_) | Command::Open(_)) && with(|a| a.demo) != Some(false) {
         return;
     }
     unsafe {
@@ -609,6 +613,10 @@ fn carry_out(window: HWND, command: Option<Command>) {
                     _ => return,
                 };
                 let _ = std::process::Command::new("explorer.exe").arg(what).spawn();
+            }
+            Command::Open(path) => {
+                use std::os::windows::process::CommandExt;
+                let _ = std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", path.display())).spawn();
             }
             Command::Minimize => drop(ShowWindow(window, SW_MINIMIZE)),
             Command::Zoom => drop(ShowWindow(window, if IsZoomed(window).as_bool() { SW_RESTORE } else { SW_MAXIMIZE })),
@@ -760,6 +768,10 @@ unsafe extern "system" fn answer(window: HWND, message: u32, wide: WPARAM, long:
                 with(|a| {
                     a.ui.active = wide.0 & 0xFFFF != 0;
                     a.stale = true;
+                    // Back from Explorer, or from anywhere: something may have changed.
+                    if a.ui.active && a.ui.storage {
+                        a.on_disk(Job::Look);
+                    }
                 });
             }
             WM_SETTINGCHANGE | WM_THEMECHANGED => {

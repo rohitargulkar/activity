@@ -95,29 +95,56 @@ impl Ui {
         let right = card.right() - INSIDE;
         let act = 74.0;
         let size = rect(right - act - 96.0, card.y, 84.0, HEADS);
-        c.text("What", rect(card.x + INSIDE + 38.0, card.y, 100.0, HEADS), SMALL, t.dim, Align::Left);
+        c.text("What", rect(card.x + INSIDE + 55.0, card.y, 100.0, HEADS), SMALL, t.dim, Align::Left);
         c.text("Size", size, SMALL_HEAD, t.ink, Align::Right);
         c.fill(rect(card.x + 1.0, card.y + HEADS, card.w - 2.0, 1.0), t.line);
         self.list = rect(card.x + 1.0, card.y + HEADS + 1.0, card.w - 2.0, (card.h - HEADS - 2.0).max(0.0));
         let list = self.list;
         let lines = self.store_lines();
-        self.list_height = lines.len() as f32 * ROW + 12.0;
+        // Where each one is. What is in an open one comes out from under it.
+        let mut tops = Vec::with_capacity(lines.len());
+        let mut top = 6.0;
+        for p in &lines {
+            let open = self.go(&format!("unfold {}", p.id), self.store_open.contains(&p.id) as u8 as f32, Feel::Calm, 0.004).clamp(0.0, 1.0);
+            tops.push((top, open));
+            top += ROW + open * p.rows() as f32 * PART;
+        }
+        self.list_height = top + 6.0;
         let most = (self.list_height - list.h).max(0.0);
         self.scroll_to = self.scroll_to.clamp(0.0, most);
         let mut moving = false;
         ease(&mut self.scroll, self.scroll_to, self.passed * 1.6, self.motion, 0.3, &mut moving);
+        self.scroll = self.scroll.min(most);
         self.moves |= moving;
         c.clip(list);
         let picked = self.store_picked.clone().and_then(|id| lines.iter().position(|p| p.id == id));
         let strong = self.active && !self.searching;
-        let mark = picked.map(|i| self.go("store mark", 6.0 + i as f32 * ROW, Feel::Calm, 0.2));
+        let mark = picked.map(|i| {
+            let y = tops[i].0;
+            match self.store_marked.take() {
+                Some((id, was)) if id != lines[i].id => {
+                    let off = self.springs.get("store mark").map_or(0.0, |s| s.at);
+                    self.begin("store mark", (was + off - y).clamp(-3.0 * ROW, 3.0 * ROW));
+                }
+                _ => {}
+            }
+            self.store_marked = Some((lines[i].id.clone(), y));
+            y + self.go("store mark", 0.0, Feel::Calm, 0.2)
+        });
+        if mark.is_none() {
+            self.store_marked = None;
+        }
         if let Some(y) = mark {
             let m = rect(list.x + 7.0, list.y + y - self.scroll + 1.0, list.w - 14.0, ROW - 2.0);
             if strong { c.round_shaded(m, 10.0, t.picked.toward(WHITE, 0.08), t.picked) } else { c.round(m, 10.0, t.picked_behind) }
         }
-        for (i, p) in lines.iter().enumerate() {
-            let top = 6.0 + i as f32 * ROW;
+        for (p, (top, open)) in lines.iter().zip(tops) {
             let place = rect(list.x, list.y + top - self.scroll, list.w, ROW);
+            let x = place.x - 1.0 + INSIDE;
+            if open > 0.0 {
+                let below = rect(list.x, place.bottom(), list.w, open * p.rows() as f32 * PART);
+                self.store_parts(c, p, below, x, size, open);
+            }
             if place.bottom() < list.y || place.y > list.bottom() {
                 continue;
             }
@@ -128,14 +155,20 @@ impl Ui {
                 c.round(rect(place.x + 7.0, place.y + 1.0, place.w - 14.0, place.h - 2.0), 10.0, t.hover.alpha(t.hover.3 * warm * (1.0 - marked)));
             }
             self.hits.push((seen, Hit::Place(p.id.clone())));
+            self.hits.push((Rect { w: INSIDE + 16.0, ..seen }, Hit::Unfold(p.id.clone())));
             let (ink, dim) = (t.ink.toward(WHITE, marked), t.dim.toward(WHITE.alpha(0.82), marked));
-            let (x, middle) = (place.x - 1.0 + INSIDE, place.y + ROW / 2.0);
+            let middle = place.y + ROW / 2.0;
+            let (sin, cos) = (open * std::f32::consts::FRAC_PI_2).sin_cos();
+            c.strokes(&[(-1.8, -3.6), (1.8, 0.0), (-1.8, 3.6)].map(|(a, b): (f32, f32)| (x + 5.0 + a * cos - b * sin, middle + a * sin + b * cos)), 1.5, dim);
+            let x = x + 17.0;
             self.folder(c, p, rect(x, middle - 15.0, 30.0, 30.0));
             c.circle(x + 26.5, middle + 10.5, 7.0, t.card.toward(t.picked, marked));
             self.paint_safe(c, x + 26.5, middle + 10.5, 5.5, p.safe);
             let text = rect(x + 38.0, place.y, (size.x - x - 44.0).max(0.0), place.h);
             c.text(&p.name, Rect { y: place.y + 5.0, h: 17.0, ..text }, BODY, ink, Align::Left);
-            c.text(&p.about, Rect { y: place.y + 21.0, h: 15.0, ..text }, SMALL, dim, Align::Left);
+            // Why it is still there matters more than what it is.
+            let (about, tone) = if p.note.is_empty() { (&p.about, dim) } else { (&p.note, t.warn.toward(WHITE, marked)) };
+            c.text(about, Rect { y: place.y + 21.0, h: 15.0, ..text }, SMALL, tone, Align::Left);
             c.text(&words::memory(p.bytes), Rect { y: place.y, h: place.h, ..size }, HEAD, ink, Align::Right);
             let b = rect(right - act, middle - 12.0, act, 24.0);
             if p.cleaning {
@@ -157,6 +190,49 @@ impl Ui {
         if below > 0.0 {
             c.round_shaded(rect(list.x, list.bottom() - 28.0, list.w, 28.0), CORNER - 1.0, t.card.alpha(0.0), t.card.alpha(below));
         }
+        c.unclip();
+    }
+
+    /// What is in a place: its largest parts, each with a bar beside its size. A click shows it in Explorer.
+    fn store_parts(&mut self, c: &mut Canvas, p: &Place, r: Rect, x: f32, size: Rect, open: f32) {
+        let (t, list) = (self.theme(), self.list);
+        let top = r.y.max(list.y);
+        let clip = rect(r.x, top, r.w, (r.bottom().min(list.bottom()) - top).max(0.0));
+        if clip.h <= 0.0 {
+            return;
+        }
+        c.clip(clip);
+        c.strength(open);
+        let most = p.parts.first().map_or(1, |p| p.bytes).max(1) as f32;
+        let names = x + 55.0;
+        for i in 0..p.rows() {
+            let line = rect(r.x, r.y + i as f32 * PART, r.w, PART);
+            if line.bottom() < clip.y || line.y > clip.bottom() {
+                continue;
+            }
+            let bar = rect(size.x - 74.0, line.y + PART / 2.0 - 2.0, 70.0, 4.0);
+            let words_at = |w: f32| rect(names, line.y, (w - names).max(0.0), PART);
+            let Some(part) = p.parts.get(i) else {
+                let (says, bytes) = if p.parts.is_empty() { (if self.store.looking || p.id == "rest" { "Looking inside\u{2026}" } else { "Explorer shows what is in it" }.to_string(), None) } else { (format!("{} more", p.more.0), Some(p.more.1)) };
+                c.text(&says, words_at(bar.x - 8.0), SMALL, t.dim, Align::Left);
+                if let Some(bytes) = bytes {
+                    c.text(&words::memory(bytes), Rect { y: line.y, h: PART, ..size }, SMALL, t.dim, Align::Right);
+                }
+                continue;
+            };
+            let seen = rect(line.x, line.y.max(clip.y), line.w, line.bottom().min(clip.bottom()) - line.y.max(clip.y));
+            let over = self.hovered(seen);
+            if over {
+                c.round(rect(names - 8.0, line.y + 1.0, r.right() - names - 6.0, PART - 2.0), 7.0, t.hover);
+                c.text("Show", rect(size.right() + 12.0, line.y, 74.0, PART), SMALL, t.link, Align::Middle);
+            }
+            c.text(&part.name, words_at(bar.x - 8.0), SMALL, t.ink, Align::Left);
+            c.round(bar, 2.0, t.track);
+            c.round(Rect { w: (bar.w * part.bytes as f32 / most).max(4.0), ..bar }, 2.0, t.colours[3]);
+            c.text(&words::memory(part.bytes), Rect { y: line.y, h: PART, ..size }, SMALL, t.dim, Align::Right);
+            self.hits.push((seen, Hit::Open(part.path.clone())));
+        }
+        c.strength(1.0);
         c.unclip();
     }
 
@@ -226,6 +302,9 @@ impl Ui {
         y += 18.0;
         self.paint_safe(c, x + 8.0, y + 9.0, 8.0, p.safe);
         c.text(word, rect(x + 22.0, y, w - 22.0, 18.0), HEAD, ink, Align::Left);
+        if !p.note.is_empty() {
+            y += 6.0 + c.paragraph(&p.note, x, y + 23.0, w, HEAD, t.warn);
+        }
         y += 23.0 + c.paragraph(&p.why, x, y + 23.0, w, BODY, t.ink) + 12.0;
         let y = (r.bottom() - 14.0 - 30.0).max(y);
         let half = (w - 8.0) / 2.0;
