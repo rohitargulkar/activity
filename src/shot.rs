@@ -1,8 +1,10 @@
 //! Draws the window into a picture file without opening it: activity.exe --shot out.png [options].
 
 use crate::gfx;
+use crate::message;
 use crate::model::World;
 use crate::ui::{Key, Ui, View};
+use crate::waste::Answer;
 
 pub fn run(args: &[String]) -> windows::core::Result<()> {
     let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
@@ -36,6 +38,25 @@ pub fn run(args: &[String]) -> windows::core::Result<()> {
         ui.typed(&text);
     }
     let kit = gfx::Kit::new()?;
+    // The small message: --message "Title|Text|Name|Quit", and with --always its third button.
+    if let Some(m) = value("--message") {
+        let part = |i: usize| m.split('|').nth(i).unwrap_or_default().to_string();
+        let mut buttons = vec![("Ignore".to_string(), Answer::Ignore), (part(3), Answer::Yes)];
+        if has("--always") {
+            buttons.insert(1, ("Always Quit".into(), Answer::Always));
+        }
+        let m = message::Message { title: part(0), text: part(1), icon: value("--icon").unwrap_or_default(), name: part(2), buttons };
+        let tall = message::height(&mut gfx::on_picture(&kit, 8, 8, 96.0 * scale)?.0, &m);
+        let (mut canvas, picture) = gfx::on_picture(&kit, (348.0 * scale) as u32, (tall * scale) as u32, 96.0 * scale)?;
+        canvas.begin();
+        message::paint(&mut canvas, &m, tall, has("--dark"), None, None);
+        canvas.end()?;
+        return gfx::save(&kit, &picture, &out);
+    }
+    if has("--choices") {
+        ui.keep = true;
+        ui.choices = vec![("a".into(), "Widgets".into(), true), ("b".into(), "Idle chats".into(), true), ("c".into(), "HP helpers, when busy".into(), false)];
+    }
     let (wide, tall) = ((w * scale).round() as u32, (h * scale).round() as u32);
     let (mut canvas, picture) = gfx::on_picture(&kit, wide, tall, 96.0 * scale)?;
     let now = world.points.back().map_or(0, |p| p.at);

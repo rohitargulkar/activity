@@ -94,6 +94,12 @@ pub fn json_text(json: &str, key: &str) -> Option<String> {
     }
 }
 
+/// The number a JSON file gives for `key`.
+pub fn json_number(json: &str, key: &str) -> Option<i64> {
+    let after = json.split_once(&format!("\"{key}\""))?.1.trim_start().strip_prefix(':')?.trim_start();
+    after.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -129,6 +135,7 @@ mod tests {
         assert_eq!(json_text(json, "status").unwrap(), "busy");
         assert_eq!(json_text(json, "pid"), None, "a number is no text");
         assert_eq!(json_text(json, "missing"), None);
+        assert_eq!((json_number(json, "pid"), json_number(json, "name"), json_number(json, "missing")), (Some(1), None, None));
         assert_eq!(json_text(r#"{"name":"cut o"#, "name"), None);
     }
 }

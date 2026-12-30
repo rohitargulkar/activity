@@ -22,6 +22,16 @@ unsafe extern "system" fn each(window: HWND, into: LPARAM) -> BOOL {
     true.into()
 }
 
+unsafe extern "system" fn each_message(window: HWND, into: LPARAM) -> BOOL {
+    let mut class = [0u16; 64];
+    let len = unsafe { GetClassNameW(window, &mut class) } as usize;
+    if String::from_utf16_lossy(&class[..len]) == "ActivityMessage" && unsafe { IsWindowVisible(window) }.as_bool() {
+        unsafe { *(into.0 as *mut HWND) = window };
+        return false.into();
+    }
+    true.into()
+}
+
 fn times(process: HANDLE) -> f64 {
     let (mut a, mut b, mut kernel, mut user) = Default::default();
     unsafe { GetProcessTimes(process, &mut a, &mut b, &mut kernel, &mut user).unwrap() };
@@ -59,6 +69,11 @@ fn main() {
             ((y as i32) << 16 | (x as i32 & 0xFFFF)) as isize
         };
         let mut others: Vec<(String, HANDLE)> = Vec::new();
+        let message = || {
+            let mut found = HWND::default();
+            let _ = EnumDesktopWindows(Some(desktop), Some(each_message), LPARAM(&raw mut found as isize));
+            (!found.is_invalid()).then_some(found)
+        };
         for step in args.split(|a| a == ",") {
             let step: Vec<&str> = step.iter().map(String::as_str).collect();
             match step[..] {
@@ -121,6 +136,37 @@ fn main() {
                     let mut other = PROCESS_INFORMATION::default();
                     CreateProcessW(None, Some(PWSTR(line.as_mut_ptr())), None, None, false, PROCESS_CREATION_FLAGS(0), None, None, &start, &mut other).expect("didn't start");
                     others.push((name.to_string(), other.hProcess));
+                }
+                // Waits for the small message, saves and tells it, and clicks a button: 0 is the left one, 1 the middle, 2 the right, - none.
+                ["message", seconds, about, button, file] => {
+                    let since = Instant::now();
+                    let found = loop {
+                        if let Some(found) = message() { break Some(found) }
+                        if since.elapsed().as_secs_f64() > seconds.parse().unwrap() { break None }
+                        std::thread::sleep(Duration::from_millis(100));
+                    };
+                    let Some(found) = found else { println!("no message in {seconds} s"); continue };
+                    SendMessageW(found, SAVE, None, None);
+                    std::fs::copy(&saved, file).expect("no picture");
+                    let text = std::fs::read_to_string(saved.with_extension("txt")).unwrap_or_default();
+                    println!("message after {:.1} s: {text}", since.elapsed().as_secs_f64());
+                    let mut r = RECT::default();
+                    GetWindowRect(found, &mut r).unwrap();
+                    println!("  at {:?}, takes the keyboard: {}", (r.left, r.top, r.right - r.left, r.bottom - r.top), GetForegroundWindow() == found);
+                    if button != "-" {
+                        assert!(text.contains(about), "it is about something else");
+                        let x = (40.0 + 134.0 * button.parse::<f32>().unwrap()) * scale;
+                        let at = LPARAM(((r.bottom - r.top - (30.0 * scale) as i32) << 16 | x as i32) as isize);
+                        let click = || for (m, w) in [(WM_MOUSEMOVE, 0), (WM_LBUTTONDOWN, 1), (WM_LBUTTONUP, 0)] { let _ = PostMessageW(Some(found), m, WPARAM(w), at); };
+                        // One that comes too early must not count.
+                        click();
+                        std::thread::sleep(Duration::from_millis(250));
+                        println!("  a click at once closes it: {}", message() != Some(found));
+                        std::thread::sleep(Duration::from_millis(700));
+                        click();
+                        std::thread::sleep(Duration::from_millis(400));
+                        println!("  a later click is taken: {}", message() != Some(found));
+                    }
                 }
                 ["alive", name] => println!("{name} runs: {}", WaitForSingleObject(others.iter().find(|(n, _)| n == name).unwrap().1, 0) != WAIT_OBJECT_0),
                 ["visible"] => println!("window visible: {}", IsWindowVisible(window).as_bool()),

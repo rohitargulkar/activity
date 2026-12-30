@@ -4,11 +4,15 @@
 //! The look follows Apple's Human Interface Guidelines, as Macbar does: 13-point text, colour
 //! only where it means something and never as the only sign, what matters most at the top, more
 //! detail only when asked for (triangles, the inspector at the side), and a question before
-//! anything that can't be undone.
+//! anything that can't be undone. How it is drawn and how it moves is in `ui/paint.rs`.
+
+mod paint;
+pub use paint::draw_button;
 
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
-use windows::Win32::Graphics::Direct2D::ID2D1PathGeometry;
+use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, ID2D1PathGeometry};
 
 use crate::gfx::*;
 use crate::kinds::Safe;
@@ -17,11 +21,10 @@ use crate::words;
 
 const SECOND: i64 = 10_000_000;
 pub const BAR: f32 = 52.0;
-const SIDE: f32 = 272.0;
-const PAD: f32 = 20.0;
-const ROW: f32 = 40.0;
+const SIDE: f32 = 280.0;
+const ROW: f32 = 42.0;
 const PART: f32 = 24.0;
-const HEADS: f32 = 26.0;
+const HEADS: f32 = 30.0;
 /// Apps below this are shown together as one line until asked for.
 const SMALL_MEMORY: f32 = (30u64 << 20) as f32;
 const SMALL_CPU: f32 = 0.5;
@@ -48,6 +51,8 @@ pub enum Hit {
     Stop,
     Graph,
     Row(String),
+    /// An app's part of the bar, or its name below.
+    Part(String),
     Arrow(String),
     Sort(View),
     Event(i64),
@@ -58,6 +63,8 @@ pub enum Hit {
     No,
     /// Whether to watch on when the window is closed.
     Keep,
+    /// Takes back what was chosen about something.
+    Forget(String),
     /// Behind a question: takes clicks so that nothing else gets them.
     Shade,
 }
@@ -74,6 +81,8 @@ pub enum Command {
     End(String, Vec<crate::sample::Key>),
     /// Watch on when the window is closed, or don't.
     Keep(bool),
+    /// Ask about this again.
+    Forget(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -85,31 +94,46 @@ pub struct Question {
     pub keys: Vec<crate::sample::Key>,
 }
 
-struct Theme {
-    window: Ink,
-    side: Ink,
-    ink: Ink,
-    dim: Ink,
-    line: Ink,
-    field: Ink,
-    button: Ink,
-    hover: Ink,
-    track: Ink,
-    accent: Ink,
-    picked: Ink,
-    picked_behind: Ink,
-    good: Ink,
-    warn: Ink,
-    red: Ink,
-    rest: Ink,
-    colours: [Ink; 9],
+pub struct Theme {
+    pub window: Ink,
+    /// What lies on the window.
+    pub card: Ink,
+    /// What lies in front of everything: a question, a message, the bubble in the graph.
+    pub sheet: Ink,
+    /// The fine edge of both.
+    pub edge: Ink,
+    /// What marks the choice that is on.
+    pub thumb: Ink,
+    /// Signs that are on, on a card.
+    pub link: Ink,
+    pub ink: Ink,
+    pub dim: Ink,
+    pub line: Ink,
+    pub field: Ink,
+    pub button: Ink,
+    pub hover: Ink,
+    pub track: Ink,
+    pub accent: Ink,
+    pub picked: Ink,
+    pub picked_behind: Ink,
+    pub good: Ink,
+    pub warn: Ink,
+    pub red: Ink,
+    pub rest: Ink,
+    /// Windows itself, in the bar and the graph.
+    pub system: Ink,
+    pub colours: [Ink; 9],
 }
 
 // macOS's system colours. The two inks are its label colours, the second one a little darker
 // than Apple's so that small text keeps a contrast of 4.5 to 1.
 const LIGHT: Theme = Theme {
-    window: Ink::hex(0xFFFFFF),
-    side: Ink::hex(0xF5F5F7),
+    window: Ink::hex(0xF1F1F5),
+    card: Ink::hex(0xFFFFFF),
+    sheet: Ink::hex(0xFFFFFF),
+    edge: Ink(0.0, 0.0, 0.0, 0.055),
+    thumb: Ink::hex(0xFFFFFF),
+    link: Ink::hex(0x0A62E6),
     ink: Ink(0.0, 0.0, 0.0, 0.87),
     dim: Ink(0.0, 0.0, 0.0, 0.58),
     line: Ink(0.0, 0.0, 0.0, 0.10),
@@ -123,13 +147,18 @@ const LIGHT: Theme = Theme {
     good: Ink::hex(0x17703A),
     warn: Ink::hex(0x9A5200),
     red: Ink::hex(0xC4001A),
-    rest: Ink::hex(0xBCBCC2),
+    rest: Ink::hex(0xD3D3DA),
+    system: Ink::hex(0xB1B1BA),
     colours: [Ink::hex(0x007AFF), Ink::hex(0xFF9500), Ink::hex(0xAF52DE), Ink::hex(0x30B0C7), Ink::hex(0xFF2D55), Ink::hex(0x34C759), Ink::hex(0x5856D6), Ink::hex(0xA2845E), Ink::hex(0xFFCC00)],
 };
 
 const DARK: Theme = Theme {
-    window: Ink::hex(0x1E1E20),
-    side: Ink::hex(0x28282B),
+    window: Ink::hex(0x151517),
+    card: Ink::hex(0x222226),
+    sheet: Ink::hex(0x303036),
+    edge: Ink(1.0, 1.0, 1.0, 0.075),
+    thumb: Ink::hex(0x5E5E66),
+    link: Ink::hex(0x4DA3FF),
     ink: Ink(1.0, 1.0, 1.0, 0.88),
     dim: Ink(1.0, 1.0, 1.0, 0.60),
     line: Ink(1.0, 1.0, 1.0, 0.11),
@@ -142,12 +171,15 @@ const DARK: Theme = Theme {
     picked_behind: Ink(1.0, 1.0, 1.0, 0.13),
     good: Ink::hex(0x5FD38A),
     warn: Ink::hex(0xFFB340),
-    red: Ink::hex(0xFF7F78),
-    rest: Ink::hex(0x5C5C62),
+    red: Ink::hex(0xFF8A84),
+    rest: Ink::hex(0x47474E),
+    system: Ink::hex(0x66666F),
     colours: [Ink::hex(0x0A84FF), Ink::hex(0xFF9F0A), Ink::hex(0xBF5AF2), Ink::hex(0x40C8E0), Ink::hex(0xFF375F), Ink::hex(0x30D158), Ink::hex(0x7D7AFF), Ink::hex(0xB59469), Ink::hex(0xFFD60A)],
 };
 
-const GREY: Ink = Ink::hex(0x8E8E93);
+pub fn theme(dark: bool) -> &'static Theme {
+    if dark { &DARK } else { &LIGHT }
+}
 
 /// One line of the list.
 #[derive(Clone, Debug, PartialEq)]
@@ -164,8 +196,17 @@ pub struct Line {
 
 /// The graph's shapes, made once per point and then only moved.
 struct Shapes {
-    key: (i64, View, usize, [i32; 4], Vec<String>),
-    paths: Vec<(ID2D1PathGeometry, String)>,
+    key: (i64, View, usize, [i32; 5], Vec<String>),
+    /// Whose it is, its area, and the line along its top.
+    bands: Vec<(String, ID2D1PathGeometry, ID2D1PathGeometry)>,
+}
+
+/// The graph as a picture, to move it without drawing its shapes again.
+struct Still {
+    canvas: u32,
+    dark: bool,
+    lit: Vec<String>,
+    picture: ID2D1Bitmap,
 }
 
 pub struct Ui {
@@ -180,11 +221,22 @@ pub struct Ui {
     all_marked: bool,
     /// The moment looked back at, or None for now.
     pub past: Option<i64>,
-    /// Where the graph ends while looking back, so that it stands still under the pointer.
-    held: i64,
+    /// The moment that the graph is drawn for. It stands still while looking back, so that nothing
+    /// moves under the pointer, and behind a question.
+    present: i64,
+    /// How far that is behind the real time.
+    lag: i64,
     pub inspector: bool,
     pub keep: bool,
+    /// What was chosen about wasteful things: its key, its name, and whether it is quit unasked.
+    pub choices: Vec<(String, String, bool)>,
     pub question: Option<Question>,
+    /// The question that is drawn: a moment longer than it is asked.
+    asked: Option<Question>,
+    asked_at: Option<Instant>,
+    /// For so long its yes can't be clicked: a second click that was meant for what was there
+    /// before must not end anything.
+    settle: Duration,
     /// What came of closing something: for which app, and what to say.
     pub note: Option<(String, String)>,
     pub dark: bool,
@@ -208,11 +260,27 @@ pub struct Ui {
     /// The parts of the bar that are on their way to a new width.
     gliding: HashSet<String>,
     last_frame: f64,
+    /// Seconds since the last picture.
+    passed: f32,
+    /// Whether something in this picture is still on its way.
+    moves: bool,
+    springs: HashMap<String, paint::Spring>,
+    /// How much each part of the bar and the graph stands out.
+    lit: HashMap<String, f32>,
+    /// What the graph last grew for, and how far it has.
+    rose: Option<(View, usize)>,
+    rise: f32,
+    /// How much of the processor reaches to the top of the graph: 25, 50 or 100 percent.
+    reach: f32,
+    /// The line that has the mark, and what the card at the side tells about.
+    marked: Option<String>,
+    told: Option<String>,
     hits: Vec<(Rect, Hit)>,
     list: Rect,
     list_height: f32,
     graph: Rect,
     shapes: Option<Shapes>,
+    drawing: Option<Still>,
     shown: Vec<Line>,
     /// How often everything was drawn, and how often because the bar moved, the list moved, or an
     /// icon was still to come. Tests look at it.
@@ -222,9 +290,9 @@ pub struct Ui {
 impl Default for Ui {
     fn default() -> Self {
         Ui {
-            view: View::Memory, sort: View::Memory, span: 120, picked: None, event: None, open: HashSet::new(), search: String::new(), searching: false, all_marked: false, past: None, held: 0, inspector: true, keep: false, question: None, note: None,
-            dark: false, active: true, motion: true, mouse: None, pressed: None, scroll: 0.0, scroll_to: 0.0, order: Vec::new(), ordered_by: None, large: HashSet::new(), top: Vec::new(), top_at: (0, View::Memory, 0), colours: HashMap::new(), places: HashMap::new(), shares: HashMap::new(), gliding: HashSet::new(), last_frame: 0.0,
-            hits: Vec::new(), list: Rect::default(), list_height: 0.0, graph: Rect::default(), shapes: None, shown: Vec::new(), drawn: [0; 4],
+            view: View::Memory, sort: View::Memory, span: 120, picked: None, event: None, open: HashSet::new(), search: String::new(), searching: false, all_marked: false, past: None, present: 0, lag: 0, inspector: true, keep: false, choices: Vec::new(), question: None, asked: None, asked_at: None, settle: Duration::from_millis(500), note: None,
+            dark: false, active: true, motion: true, mouse: None, pressed: None, scroll: 0.0, scroll_to: 0.0, order: Vec::new(), ordered_by: None, large: HashSet::new(), top: Vec::new(), top_at: (0, View::Memory, 0), colours: HashMap::new(), places: HashMap::new(), shares: HashMap::new(), gliding: HashSet::new(), last_frame: 0.0, passed: 0.0, moves: false, springs: HashMap::new(), lit: HashMap::new(), rose: None, rise: 1.0, reach: 100.0, marked: None, told: None,
+            hits: Vec::new(), list: Rect::default(), list_height: 0.0, graph: Rect::default(), shapes: None, drawing: None, shown: Vec::new(), drawn: [0; 4],
         }
     }
 }
@@ -234,11 +302,13 @@ struct Share {
     id: String,
     name: String,
     value: f32,
+    /// It isn't there at the shown moment, but it is in the graph.
+    closed: bool,
 }
 
 impl Ui {
     fn theme(&self) -> &'static Theme {
-        if self.dark { &DARK } else { &LIGHT }
+        theme(self.dark)
     }
 
     /// The point of the timeline that is shown, or None for now.
@@ -391,7 +461,7 @@ impl Ui {
 
     pub fn colour(&self, id: &str) -> Ink {
         match id {
-            "windows" => GREY,
+            "windows" => self.theme().system,
             _ => self.colours.get(id).map_or(self.theme().rest, |c| self.theme().colours[*c]),
         }
     }
@@ -407,11 +477,19 @@ impl Ui {
             (View::Processor, None) => (100.0, world.cpu),
             (View::Processor, Some(i)) => (100.0, world.points[i].cpu),
         };
-        let mut shares: Vec<Share> = self.top.iter().filter_map(|id| apps.iter().find(|l| l.id == *id)).map(|l| Share { id: l.id.clone(), name: l.name.clone(), value: value(l) }).collect();
+        let mut shares: Vec<Share> = self
+            .top
+            .iter()
+            .filter_map(|id| match apps.iter().find(|l| l.id == *id) {
+                Some(l) => Some(Share { id: l.id.clone(), name: l.name.clone(), value: value(l), closed: false }),
+                // What has a colour in the graph needs a name below it.
+                None => world.find(id).map(|g| Share { id: id.clone(), name: g.name.clone(), value: 0.0, closed: true }),
+            })
+            .collect();
         let windows = apps.iter().find(|l| l.id == "windows").map_or(0.0, value);
         let named: f32 = shares.iter().map(|s| s.value).sum();
-        shares.push(Share { id: REST.into(), name: "Everything else".into(), value: (used - named - windows).max(0.0) });
-        shares.push(Share { id: "windows".into(), name: "Windows".into(), value: windows });
+        shares.push(Share { id: REST.into(), name: "Everything else".into(), value: (used - named - windows).max(0.0), closed: false });
+        shares.push(Share { id: "windows".into(), name: "Windows".into(), value: windows, closed: false });
         (shares, whole.max(1.0))
     }
 
@@ -435,695 +513,13 @@ impl Ui {
         }
     }
 
-    // ---- drawing ----
-
-    /// Draws everything. `clock` is in seconds and `now` in Windows' time. Returns whether
-    /// something is still moving.
-    pub fn paint(&mut self, c: &mut Canvas, world: &World, w: f32, h: f32, clock: f64, now: i64) -> bool {
-        let t = self.theme();
-        let passed = (clock - self.last_frame).clamp(0.0, 0.1) as f32;
-        self.last_frame = clock;
-        self.hits.clear();
-        // What it asks about has ended by itself.
-        if self.question.as_ref().is_some_and(|q| !world.groups.iter().any(|g| g.id == q.id)) {
-            self.question = None;
-        }
-        self.rank(world);
-        c.fill(rect(0.0, 0.0, w, h), t.window);
-        let side = if self.inspector && w >= 760.0 { SIDE } else { 0.0 };
-        let mut moving = false;
-
-        let main = rect(0.0, BAR, w - side, h - BAR);
-        let mut y = main.y + 14.0;
-        let inner = rect(PAD, y, main.w - 2.0 * PAD, 0.0);
-        y = self.summary(c, world, inner, passed, &mut moving);
-        self.drawn[0] += 1;
-        self.drawn[1] += moving as u32;
-        let bar_moves = std::mem::take(&mut moving);
-        let tall = (h * 0.16).clamp(72.0, 150.0);
-        self.graph = c.snap(rect(PAD, y, inner.w, tall));
-        self.paint_graph(c, world, now);
-        self.hits.push((self.graph, Hit::Graph));
-        y += tall + 4.0;
-        y = self.under_graph(c, world, rect(PAD, y, inner.w, 0.0));
-        self.paint_list(c, world, rect(0.0, y, main.w, h - y), passed, &mut moving);
-        self.drawn[2] += moving as u32;
-        moving |= bar_moves;
-
-        if side > 0.0 {
-            self.paint_side(c, world, rect(w - side, BAR, side, h - BAR), now);
-        }
-        self.toolbar(c, world, w);
-        if self.question.is_some() {
-            self.paint_question(c, w, h);
-        }
-        self.drawn[3] += c.waiting as u32;
-        moving || c.waiting
-    }
-
-    fn hovered(&self, r: Rect) -> bool {
-        self.mouse.is_some_and(|(x, y)| r.has(x, y))
-    }
-
-    fn toolbar(&mut self, c: &mut Canvas, world: &World, w: f32) {
-        let t = self.theme();
-        c.fill(rect(0.0, 0.0, w, BAR), t.side);
-        c.fill(rect(0.0, BAR - 1.0, w, 1.0), t.line);
-        let lights = rect(12.0, 14.0, 64.0, 24.0);
-        let over = self.hovered(lights) && self.question.is_none();
-        for (i, colour) in [Ink::hex(0xFF5F57), Ink::hex(0xFEBC2E), Ink::hex(0x28C840)].into_iter().enumerate() {
-            let x = 22.0 + i as f32 * 20.0;
-            let colour = if self.active || over { colour } else { t.ink.alpha(0.16) };
-            let held = self.pressed == Some(Hit::Light(i as u8));
-            c.circle(x, 26.0, 6.0, if held { colour.toward(Ink::hex(0), 0.25) } else { colour });
-            if over {
-                let sign = Ink(0.0, 0.0, 0.0, 0.55);
-                match i {
-                    0 => {
-                        c.line((x - 2.6, 23.4), (x + 2.6, 28.6), 1.2, sign);
-                        c.line((x + 2.6, 23.4), (x - 2.6, 28.6), 1.2, sign);
-                    }
-                    1 => c.line((x - 3.2, 26.0), (x + 3.2, 26.0), 1.4, sign),
-                    _ => {
-                        c.line((x - 3.0, 26.0), (x + 3.0, 26.0), 1.3, sign);
-                        c.line((x, 23.0), (x, 29.0), 1.3, sign);
-                    }
-                }
-            }
-            self.hits.push((rect(x - 10.0, 14.0, 20.0, 24.0), Hit::Light(i as u8)));
-        }
-        let (mood, serious) = self.mood(world);
-        let ink = if self.active { t.ink } else { t.dim };
-        let search = rect(w - 16.0 - if w < 700.0 { 150.0 } else { 190.0 }, 12.0, if w < 700.0 { 150.0 } else { 190.0 }, 28.0);
-        let info = rect(search.x - 40.0, 12.0, 32.0, 28.0);
-        let stop = rect(info.x - 34.0, 12.0, 32.0, 28.0);
-        let tabs = rect(stop.x - 184.0, 12.0, 170.0, 28.0);
-        let room = tabs.x - 94.0;
-        c.text("Activity", rect(88.0, 9.0, room, 18.0), HEAD, ink, Align::Left);
-        c.text(mood, rect(88.0, 26.0, room, 15.0), SMALL, if serious { t.warn } else { t.dim }, Align::Left);
-
-        self.choice(c, tabs, &[("Memory", self.view == View::Memory, Hit::View(View::Memory)), ("Processor", self.view == View::Processor, Hit::View(View::Processor))]);
-
-        let can = self.closable(world).is_some();
-        self.tool(c, stop, Hit::Stop, can, false);
-        let (x, y) = (stop.x + 16.0, stop.y + 14.0);
-        let sign = if can { t.ink } else { t.ink.alpha(0.28) };
-        let (a, b) = (7.0, 2.9);
-        c.strokes(&[(x - b, y - a), (x + b, y - a), (x + a, y - b), (x + a, y + b), (x + b, y + a), (x - b, y + a), (x - a, y + b), (x - a, y - b), (x - b, y - a)], 1.3, sign);
-        c.strokes(&[(x - 2.6, y - 2.6), (x + 2.6, y + 2.6)], 1.3, sign);
-        c.strokes(&[(x + 2.6, y - 2.6), (x - 2.6, y + 2.6)], 1.3, sign);
-        let fits = w >= 760.0;
-        self.tool(c, info, Hit::Info, fits, self.inspector && fits);
-        let (x, y) = (info.x + 16.0, info.y + 14.0);
-        let sign = if fits { t.ink } else { t.ink.alpha(0.28) };
-        c.outline(rect(x - 8.0, y - 6.5, 16.0, 13.0), 3.0, 1.3, sign);
-        c.line((x + 3.0, y - 6.0), (x + 3.0, y + 6.0), 1.3, sign);
-
-        c.round(search, 7.0, t.field);
-        if self.searching && self.active {
-            c.outline(Rect { x: search.x - 2.0, y: search.y - 2.0, w: search.w + 4.0, h: search.h + 4.0 }, 9.0, 2.5, Ink::hex(0x0A84FF).alpha(0.65));
-        }
-        let (x, y) = (search.x + 14.0, search.y + 13.0);
-        c.outline(rect(x - 5.0, y - 5.0, 9.5, 9.5), 4.75, 1.3, t.dim);
-        c.strokes(&[(x + 3.4, y + 3.4), (x + 6.4, y + 6.4)], 1.4, t.dim);
-        let words = rect(search.x + 27.0, search.y, search.w - 50.0, search.h);
-        self.hits.push((search, Hit::Search));
-        if self.search.is_empty() {
-            c.text("Search", words, BODY, t.dim, Align::Left);
-        } else {
-            let long = c.width(&self.search, BODY).min(words.w);
-            if self.all_marked {
-                c.fill(rect(words.x - 1.0, words.y + 5.0, long + 2.0, 18.0), Ink::hex(0x0A84FF).alpha(0.35));
-            }
-            let text = self.search.clone();
-            c.text(&text, words, BODY, t.ink, Align::Left);
-            let (x, y) = (search.right() - 13.0, search.y + 14.0);
-            c.circle(x, y, 6.5, t.dim);
-            c.strokes(&[(x - 2.2, y - 2.2), (x + 2.2, y + 2.2)], 1.3, t.side);
-            c.strokes(&[(x + 2.2, y - 2.2), (x - 2.2, y + 2.2)], 1.3, t.side);
-            self.hits.push((rect(x - 10.0, y - 12.0, 22.0, 24.0), Hit::ClearSearch));
-        }
-        if self.searching && self.active && !self.all_marked {
-            let x = words.x + if self.search.is_empty() { 0.0 } else { c.width(&self.search, BODY).min(words.w) + 0.5 };
-            c.fill(rect(x, words.y + 6.0, 1.2, 16.0), Ink::hex(0x0A84FF));
-        }
-    }
-
-    /// A button of the toolbar: no edge until the pointer is on it, as on a Mac.
-    fn tool(&mut self, c: &Canvas, r: Rect, hit: Hit, can: bool, on: bool) {
-        let t = self.theme();
-        if can && self.pressed.as_ref() == Some(&hit) {
-            c.round(r, 6.0, t.button.alpha(t.button.3 * 1.8));
-        } else if on || (can && self.hovered(r)) {
-            c.round(r, 6.0, t.button);
-        }
-        if can {
-            self.hits.push((r, hit));
-        }
-    }
-
-    /// A row of choices of which one is on.
-    fn choice(&mut self, c: &mut Canvas, r: Rect, items: &[(&str, bool, Hit)]) {
-        let t = self.theme();
-        c.round(r, 7.0, t.field);
-        let each = r.w / items.len() as f32;
-        for (i, (name, on, hit)) in items.iter().enumerate() {
-            let place = rect(r.x + i as f32 * each, r.y, each, r.h);
-            if *on {
-                let front = if self.dark { Ink::hex(0x636368) } else { Ink::hex(0xFFFFFF) };
-                c.round(Rect { y: place.y + 2.8, ..place.inset(2.0) }, 5.5, Ink(0.0, 0.0, 0.0, 0.10));
-                c.round(place.inset(2.0), 5.5, front);
-            }
-            let font = if r.h < 26.0 { if *on { SMALL_HEAD } else { SMALL } } else if *on { HEAD } else { BODY };
-            c.text(name, place, font, t.ink, Align::Middle);
-            self.hits.push((place, hit.clone()));
-        }
-    }
-
-    fn summary(&mut self, c: &mut Canvas, world: &World, r: Rect, passed: f32, moving: &mut bool) -> f32 {
-        let t = self.theme();
-        let (shares, whole) = self.shares(world);
-        let used: f32 = shares.iter().map(|s| s.value).sum();
-        let (large, after) = match self.view {
-            View::Memory => (format!("{} free", words::memory((whole - used).max(0.0) as u64)), format!("of {}", words::memory(whole as u64))),
-            View::Processor => (format!("{} in use", words::percent(used)), String::new()),
-        };
-        let spans = rect(r.right() - 168.0, r.y + 4.0, 168.0, 24.0);
-        let wide = c.width(&large, LARGE);
-        c.text(&large, rect(r.x, r.y, wide + 4.0, 32.0), LARGE, t.ink, Align::Left);
-        let mut x = r.x + wide + 10.0;
-        if !after.is_empty() {
-            c.text(&after, rect(x, r.y + 5.0, 90.0, 24.0), BODY, t.dim, Align::Left);
-            x += c.width(&after, BODY) + 14.0;
-        }
-        if let Some(at) = self.past {
-            let label = format!("at {}", words::clock(at));
-            c.text(&label, rect(x, r.y + 5.0, 80.0, 24.0), HEAD, t.ink, Align::Left);
-            x += c.width(&label, HEAD) + 12.0;
-            let button = rect(x, r.y + 5.0, 96.0, 22.0);
-            if button.right() < spans.x - 6.0 {
-                self.button(c, button, "Back to now", Hit::Now, true, true);
-            }
-        }
-        let choices: Vec<(&str, bool, Hit)> = SPANS.iter().map(|(n, name)| (*name, self.span == *n, Hit::Span(*n))).collect();
-        self.choice(c, spans, &choices);
-
-        // The bar. Its parts grow and shrink softly.
-        let bar = rect(r.x, r.y + 42.0, r.w, 20.0);
-        c.round(bar, 6.0, t.track);
-        let mut x = bar.x;
-        for s in &shares {
-            let want = (s.value / whole).clamp(0.0, 1.0);
-            let share = self.shares.entry(s.id.clone()).or_insert(want);
-            // The small changes of every second just happen. Only a real change is shown as one.
-            let near = if (*share - want).abs() * bar.w < 5.0 && !self.gliding.contains(&s.id) { 1.0 } else { 0.0008 };
-            ease(share, want, passed, self.motion, near, moving);
-            if *share == want { self.gliding.remove(&s.id); } else { self.gliding.insert(s.id.clone()); }
-            let wide = *share * bar.w;
-            if wide >= 0.75 {
-                let gap = if wide > 3.0 { 1.0 } else { 0.0 };
-                // Each part is cut out of the whole rounded bar, so only its ends are round.
-                c.clip(rect(x, bar.y, wide - gap, bar.h));
-                c.round(bar, 6.0, self.colour(&s.id));
-                c.unclip();
-            }
-            x += wide;
-        }
-        self.shares.retain(|id, _| shares.iter().any(|s| s.id == *id));
-        self.gliding.retain(|id| shares.iter().any(|s| s.id == *id));
-
-        // Which colour is what, over as many lines as it needs.
-        let (mut x, mut y) = (r.x, bar.bottom() + 8.0);
-        for s in &shares {
-            let value = self.amount(s.value);
-            let (name, number) = (c.width(&s.name, SMALL), c.width(&value, SMALL));
-            let wide = 14.0 + name + 5.0 + number + 16.0;
-            if x + wide - 16.0 > r.right() && x > r.x {
-                x = r.x;
-                y += 18.0;
-            }
-            c.round(rect(x, y + 4.0, 9.0, 9.0), 2.5, self.colour(&s.id));
-            c.text(&s.name, rect(x + 14.0, y, name + 2.0, 17.0), SMALL, t.ink, Align::Left);
-            c.text(&value, rect(x + 19.0 + name, y, number + 2.0, 17.0), SMALL, t.dim, Align::Left);
-            x += wide;
-        }
-        y + 26.0
-    }
-
-    /// The graph alone: this is what is drawn again and again while it glides.
-    pub fn paint_graph(&mut self, c: &mut Canvas, world: &World, now: i64) {
-        let t = self.theme();
-        let r = self.graph;
-        if r.w < 10.0 {
-            return;
-        }
-        c.fill(r, t.window);
-        c.fill(r, t.track);
-        c.clip(r);
-        let step = r.w / (self.span - 1) as f32;
-        let last = world.points.back().map_or(0, |p| p.at);
-        // While looking back the graph stands still. Otherwise the newest point comes in from
-        // the right during the second after it was measured.
-        let (end, late) = match self.past {
-            Some(_) => (world.points.partition_point(|p| p.at <= self.held).saturating_sub(1), 0.0),
-            None if self.motion => (world.points.len().saturating_sub(1), 1.0 - ((now - last) as f32 / SECOND as f32).clamp(0.0, 1.0)),
-            None => (world.points.len().saturating_sub(1), 0.0),
-        };
-        if world.points.len() > 1 {
-            let key = (world.points.get(end).map_or(0, |p| p.at), self.view, self.span, [r.x, r.y, r.w, r.h].map(|v| (v * 8.0) as i32), self.top.clone());
-            if self.shapes.as_ref().is_none_or(|s| s.key != key) {
-                self.shapes = Some(Shapes { paths: self.make_shapes(c, world, end, step), key });
-            }
-            c.shift(late * step, 0.0);
-            for (path, id) in &self.shapes.as_ref().unwrap().paths {
-                c.fill_path(path, self.colour(id));
-            }
-            c.shift(0.0, 0.0);
-        }
-        // A quarter, a half, three quarters.
-        for part in 1..4 {
-            c.fill(rect(r.x, (r.y + r.h * part as f32 / 4.0).round(), r.w, 1.0), t.window.alpha(if part == 2 { 0.35 } else { 0.18 }));
-        }
-        let x_of = |at: i64| {
-            let i = world.points.partition_point(|p| p.at < at) as f32;
-            r.right() - (end as f32 - i) * step + late * step
-        };
-        for e in &world.events {
-            let x = x_of(e.at);
-            if x >= r.x && x <= r.right() {
-                let on = self.event == Some(e.at);
-                let ink = match e.kind {
-                    What::Low => t.red,
-                    _ => t.ink,
-                };
-                c.fill(rect(x - 0.5, r.y, 1.0, r.h), ink.alpha(if on { 0.6 } else { 0.25 }));
-                c.circle(x, r.y + 6.0, if on { 4.5 } else { 3.5 }, t.window);
-                c.circle(x, r.y + 6.0, if on { 3.5 } else { 2.5 }, ink);
-            }
-        }
-        if let Some(at) = self.past {
-            c.fill(rect(x_of(at) - 1.0, r.y, 2.0, r.h), t.ink);
-        } else if self.question.is_none() && let Some((mx, _)) = self.mouse.filter(|(x, y)| r.has(*x, *y)) {
-            c.fill(rect(mx - 0.5, r.y, 1.0, r.h), t.ink.alpha(0.5));
-        }
-        c.unclip();
-        c.outline(r, 0.0, 1.0, t.line);
-    }
-
-    fn make_shapes(&self, c: &Canvas, world: &World, end: usize, step: f32) -> Vec<(ID2D1PathGeometry, String)> {
-        let r = self.graph;
-        // Not more points than there are pixels.
-        let every = (0.75 / step).ceil().max(1.0) as usize;
-        let from = end.saturating_sub(self.span + every);
-        let picks: Vec<usize> = (from..=end).rev().step_by(every).collect::<Vec<_>>().into_iter().rev().collect();
-        if picks.len() < 2 {
-            return Vec::new();
-        }
-        let whole = if self.view == View::Memory { world.total.max(1) as f32 } else { 100.0 };
-        let mut low = vec![0.0f32; picks.len()];
-        let mut paths = Vec::new();
-        let order: Vec<&str> = ["windows", REST].into_iter().chain(self.top.iter().rev().map(String::as_str)).collect();
-        for id in order {
-            let mut points: Vec<(f32, f32)> = Vec::with_capacity(picks.len() * 2);
-            let track = world.tracks.get(id);
-            let mut any = false;
-            let mut high = low.clone();
-            for (k, i) in picks.iter().enumerate() {
-                let value = if id == REST {
-                    let named: f32 = self.top.iter().map(String::as_str).chain(["windows"]).filter_map(|id| world.tracks.get(id)).map(|t| self.at(t, *i)).sum();
-                    let used = if self.view == View::Memory { world.total as f32 - world.points[*i].free } else { world.points[*i].cpu };
-                    (used - named).max(0.0)
-                } else {
-                    track.map_or(0.0, |t| self.at(t, *i))
-                };
-                any |= value > 0.0;
-                high[k] = (low[k] + value / whole).min(1.0);
-                points.push((r.right() - (end - i) as f32 * step, r.bottom() - high[k] * r.h));
-            }
-            for (k, i) in picks.iter().enumerate().rev() {
-                points.push((r.right() - (end - i) as f32 * step, r.bottom() - low[k] * r.h));
-            }
-            low = high;
-            if any && let Some(path) = c.path(&points, true) {
-                paths.push((path, id.to_string()));
-            }
-        }
-        paths
-    }
-
-    fn at(&self, track: &crate::model::Track, i: usize) -> f32 {
-        if self.view == View::Memory { &track.memory } else { &track.cpu }.get(i).copied().unwrap_or(0.0)
-    }
-
-    fn under_graph(&mut self, c: &mut Canvas, world: &World, r: Rect) -> f32 {
-        let t = self.theme();
-        let from = SPANS.iter().find(|(n, _)| *n == self.span).map_or("", |(_, name)| name);
-        let line = rect(r.x, r.y, r.w, 16.0);
-        let hover = if self.past.is_none() && self.question.is_none() { self.mouse.filter(|(x, y)| self.graph.has(*x, *y)) } else { None };
-        let there = hover.and_then(|(x, _)| self.moment(world, x)).map(|at| world.index_at(at));
-        c.text(&format!("{from} ago"), line, SMALL, t.dim, Align::Left);
-        c.text(if self.past.is_some() { "" } else { "Now" }, line, SMALL, t.dim, Align::Right);
-        if let Some(p) = there.and_then(|i| world.points.get(i)) {
-            let what = if self.view == View::Memory { format!("{} free", words::memory(p.free as u64)) } else { format!("{} in use", words::percent(p.cpu)) };
-            c.text(&format!("{}: {what}. Click to look back.", words::clock(p.at)), line, SMALL, t.ink, Align::Middle);
-        } else if self.past.is_some() {
-            c.text("Drag along the graph to look back", line, SMALL, t.dim, Align::Middle);
-        }
-        let mut y = r.y + 20.0;
-        // The latest things that happened, as many as fit on one line.
-        let mut chips: Vec<(f32, &Event, String)> = Vec::new();
-        let mut room = r.w;
-        for e in world.events.iter().rev().take(6) {
-            let time = words::clock(e.at);
-            let wide = c.width(&time, SMALL) + c.width(&e.short, SMALL) + 27.0;
-            if wide > room {
-                break;
-            }
-            room -= wide + 8.0;
-            chips.push((wide, e, time));
-        }
-        if !chips.is_empty() {
-            let mut x = r.x;
-            for (wide, e, time) in chips.into_iter().rev() {
-                let chip = rect(x, y, wide, 24.0);
-                let on = self.event == Some(e.at);
-                let over = self.hovered(chip) && self.question.is_none();
-                c.round(chip, 6.0, if on { t.picked } else if over { t.button.alpha(t.button.3 * 1.6) } else { t.button });
-                let (first, second) = if on { (Ink(1.0, 1.0, 1.0, 0.85), Ink(1.0, 1.0, 1.0, 1.0)) } else { (t.dim, if e.kind == What::Low { t.red } else { t.ink }) };
-                let long = c.width(&time, SMALL);
-                c.text(&time, rect(x + 10.0, y, long + 2.0, 24.0), SMALL, first, Align::Left);
-                c.text(&e.short, rect(x + 17.0 + long, y, wide - long - 20.0, 24.0), SMALL, second, Align::Left);
-                self.hits.push((chip, Hit::Event(e.at)));
-                x += wide + 8.0;
-            }
-            y += 30.0;
-        }
-        y + 4.0
-    }
-
-    fn paint_list(&mut self, c: &mut Canvas, world: &World, r: Rect, passed: f32, moving: &mut bool) {
-        let t = self.theme();
-        let right = r.right() - PAD;
-        let (memory, processor) = (rect(right - 78.0, r.y, 78.0, HEADS), rect(right - 160.0, r.y, 76.0, HEADS));
-        let graphs = r.w >= 620.0;
-        let spark = rect(processor.x - 96.0, r.y, 84.0, HEADS);
-        let names = if graphs { spark.x } else { processor.x };
-        c.fill(rect(r.x, r.y, r.w, 1.0), t.line);
-        c.fill(rect(r.x, r.y + HEADS, r.w, 1.0), t.line);
-        c.text("App", rect(PAD + 50.0, r.y, 100.0, HEADS), SMALL, t.dim, Align::Left);
-        if graphs {
-            c.text(if self.view == View::Memory { "Memory over time" } else { "Processor over time" }, Rect { x: spark.x - 12.0, w: spark.w + 20.0, ..spark }, SMALL, t.dim, Align::Left);
-        }
-        for (place, name, sort) in [(processor, "Processor", View::Processor), (memory, "Memory", View::Memory)] {
-            let on = self.sort == sort;
-            c.text(name, Rect { w: place.w - 12.0, ..place }, if on { SMALL_HEAD } else { SMALL }, if on { t.ink } else { t.dim }, Align::Right);
-            if on {
-                let (x, y) = (place.right() - 5.0, place.y + 13.0);
-                c.strokes(&[(x - 3.0, y - 1.5), (x, y + 1.5), (x + 3.0, y - 1.5)], 1.2, t.ink);
-            }
-            self.hits.push((place, Hit::Sort(sort)));
-        }
-        self.list = rect(r.x, r.y + HEADS + 1.0, r.w, (r.h - HEADS - 1.0).max(0.0));
-        let list = self.list;
-        let lines = self.lines(world);
-        let height = |l: &Line| if l.part { PART } else { ROW };
-        self.list_height = lines.iter().map(height).sum::<f32>() + 12.0;
-        let most = (self.list_height - list.h).max(0.0);
-        self.scroll_to = self.scroll_to.clamp(0.0, most);
-        ease(&mut self.scroll, self.scroll_to, passed * 1.6, self.motion, 0.3, moving);
-
-        c.clip(list);
-        let mut top = 6.0;
-        let mut later = Vec::new();
-        for l in &lines {
-            let h = height(l);
-            // A line that is new appears where it belongs. One that was there slides to its new place.
-            let y = self.places.entry(l.id.clone()).or_insert(top);
-            if (*y - top).abs() > list.h {
-                *y = top;
-            }
-            ease(y, top, passed, self.motion, 0.3, moving);
-            later.push((rect(list.x, list.y + *y - self.scroll, list.w, h), l));
-            top += h;
-        }
-        self.places.retain(|id, _| lines.iter().any(|l| l.id == *id));
-        for (place, l) in later {
-            if place.bottom() < list.y || place.y > list.bottom() {
-                continue;
-            }
-            self.paint_line(c, world, place, l, names, graphs.then_some(spark), processor, memory);
-            // Only what can be seen can be clicked.
-            let seen = rect(place.x, place.y.max(list.y), place.w, place.bottom().min(list.bottom()) - place.y.max(list.y));
-            if !l.part {
-                self.hits.push((seen, Hit::Row(l.id.clone())));
-                self.hits.push((Rect { w: PAD + 14.0 + l.depth as f32 * 18.0, ..seen }, Hit::Arrow(l.id.clone())));
-            }
-        }
-        if lines.is_empty() {
-            let text = if world.groups.is_empty() { "Looking at this PC\u{2026}" } else { "Nothing matches your search" };
-            c.text(text, rect(list.x, list.y + 24.0, list.w, 24.0), BODY, t.dim, Align::Middle);
-        }
-        if most > 1.0 && self.hovered(list) {
-            let long = (list.h * list.h / self.list_height).max(28.0);
-            let y = list.y + 3.0 + (list.h - 6.0 - long) * (self.scroll / most).clamp(0.0, 1.0);
-            c.round(rect(list.right() - 10.0, y, 6.0, long), 3.0, t.ink.alpha(0.28));
-        }
-        c.unclip();
-        self.shown = lines;
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn paint_line(&self, c: &mut Canvas, world: &World, place: Rect, l: &Line, names: f32, spark: Option<Rect>, processor: Rect, memory: Rect) {
-        let t = self.theme();
-        let picked = !l.part && self.event.is_none() && self.picked.as_deref() == Some(&l.id);
-        let strong = picked && self.active && !self.searching;
-        if picked {
-            c.round(rect(place.x + 10.0, place.y + 1.0, place.w - 20.0, place.h - 2.0), 6.0, if strong { t.picked } else { t.picked_behind });
-        } else if !l.part && self.question.is_none() && self.hovered(place) && self.list.has(self.mouse.unwrap().0, self.mouse.unwrap().1) {
-            c.round(rect(place.x + 10.0, place.y + 1.0, place.w - 20.0, place.h - 2.0), 6.0, t.hover);
-        }
-        let (ink, dim) = if strong { (Ink(1.0, 1.0, 1.0, 1.0), Ink(1.0, 1.0, 1.0, 0.82)) } else { (t.ink, t.dim) };
-        let x = PAD + l.depth as f32 * 18.0;
-        let number = |c: &mut Canvas, place_x: Rect, text: String, ink: Ink, font: Font| c.text(&text, Rect { y: place.y, h: place.h, w: place_x.w - 12.0, ..place_x }, font, ink, Align::Right);
-        if l.part {
-            let wide = c.width(&l.name, SMALL).min((names - x - 62.0).max(20.0));
-            c.text(&l.name, rect(x + 32.0, place.y, wide + 2.0, place.h), SMALL, ink, Align::Left);
-            c.text(&l.about, rect(x + 42.0 + wide, place.y, (names - x - 54.0 - wide).max(0.0), place.h), SMALL, dim, Align::Left);
-            number(c, processor, words::percent(l.cpu), dim, SMALL);
-            number(c, memory, words::memory(l.memory as u64), dim, SMALL);
-            return;
-        }
-        let middle = place.y + place.h / 2.0;
-        if self.past.is_none() || l.id == SMALLS {
-            let (ax, open) = (x + 5.0, self.open.contains(&l.id));
-            let points = if open { [(ax - 3.6, middle - 1.8), (ax, middle + 1.8), (ax + 3.6, middle - 1.8)] } else { [(ax - 1.8, middle - 3.6), (ax + 1.8, middle), (ax - 1.8, middle + 3.6)] };
-            c.strokes(&points, 1.5, dim);
-        }
-        let tile = rect(x + 18.0, middle - 12.0, 24.0, 24.0);
-        self.tile(c, world, &l.id, &l.name, tile);
-        let text = rect(x + 50.0, place.y, (names - x - 58.0).max(0.0), place.h);
-        c.text(&l.name, Rect { y: place.y + 4.0, h: 17.0, ..text }, if strong { HEAD } else { BODY }, ink, Align::Left);
-        c.text(&l.about, Rect { y: place.y + 20.0, h: 15.0, ..text }, SMALL, dim, Align::Left);
-        if let Some(s) = spark && let Some(track) = world.tracks.get(&l.id) {
-            self.spark(c, world, track, rect(s.x, place.y + 9.0, s.w, place.h - 18.0), if strong { Ink(1.0, 1.0, 1.0, 0.85) } else { self.colour(&l.id) });
-        }
-        let by_memory = self.sort == View::Memory;
-        number(c, processor, words::percent(l.cpu), if by_memory { dim } else { ink }, if by_memory { BODY } else { HEAD });
-        number(c, memory, words::memory(l.memory as u64), if by_memory { ink } else { dim }, if by_memory { HEAD } else { BODY });
-    }
-
-    /// What one app used over the shown time, on the same scale for all of them.
-    fn spark(&self, c: &Canvas, world: &World, track: &crate::model::Track, r: Rect, ink: Ink) {
-        let end = match self.past {
-            Some(_) => world.points.partition_point(|p| p.at <= self.held).saturating_sub(1),
-            None => world.points.len().saturating_sub(1),
-        };
-        let parts = 42usize;
-        let whole = if self.view == View::Memory { world.total as f32 / 4.0 } else { 50.0 };
-        let mut points = vec![(r.x, r.bottom())];
-        for k in 0..=parts {
-            let back = (parts - k) * self.span / parts;
-            let value = if back > end { 0.0 } else { (0..(self.span / parts).max(1)).filter_map(|n| (back + n <= end).then(|| self.at(track, end - back - n))).fold(0.0, f32::max) };
-            // Small values still show as a thin line.
-            let high = if value > 0.0 { (value / whole).min(1.0).sqrt().max(0.05) } else { 0.0 };
-            points.push((r.x + r.w * k as f32 / parts as f32, r.bottom() - high * r.h));
-        }
-        points.push((r.right(), r.bottom()));
-        c.fill(rect(r.x, r.bottom(), r.w, 1.0), ink.alpha(0.25));
-        if let Some(path) = c.path(&points, true) {
-            c.fill_path(&path, ink);
-        }
-    }
-
-    /// An app's own icon, or a tile in the same shape for what has none.
-    fn tile(&self, c: &mut Canvas, world: &World, id: &str, name: &str, r: Rect) {
-        let t = self.theme();
-        let white = Ink(1.0, 1.0, 1.0, 1.0);
-        let round = r.w * 0.24;
-        let (x, y, u) = (r.x + r.w / 2.0, r.y + r.h / 2.0, r.w / 24.0);
-        let plain = |c: &Canvas, ink: Ink| c.round(r.inset(u), round, ink);
-        if id == SMALLS {
-            plain(c, t.rest);
-            for (dx, dy) in [(-3.5, -3.5), (3.5, -3.5), (-3.5, 3.5), (3.5, 3.5)] {
-                c.circle(x + dx * u, y + dy * u, 2.0 * u, white);
-            }
-        } else if id == "windows" {
-            plain(c, GREY);
-            for (dx, dy) in [(-5.2, -5.2), (0.6, -5.2), (-5.2, 0.6), (0.6, 0.6)] {
-                c.round(rect(x + dx * u, y + dy * u, 4.6 * u, 4.6 * u), 0.8 * u, white);
-            }
-        } else if id.starts_with("work:") {
-            plain(c, Ink::hex(0x3A3A3E));
-            c.strokes(&[(x - 5.0 * u, y - 4.0 * u), (x - 1.0 * u, y), (x - 5.0 * u, y + 4.0 * u)], 1.8 * u, white);
-            c.strokes(&[(x + 0.5 * u, y + 4.0 * u), (x + 5.0 * u, y + 4.0 * u)], 1.8 * u, white);
-        } else if !world.find(id).is_some_and(|g| c.icon(&g.icon, r, 1.0)) {
-            // Which grey or colour it gets doesn't change: it follows from the name.
-            let sum = name.bytes().fold(0usize, |s, b| s.wrapping_mul(31).wrapping_add(b as usize));
-            plain(c, t.colours[sum % 8].toward(Ink::hex(0x707078), 0.45));
-            let first: String = name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
-            c.text(&first, r, if r.w > 30.0 { TITLE } else { HEAD }, white, Align::Middle);
-        }
-    }
-
-    fn button(&mut self, c: &mut Canvas, r: Rect, name: &str, hit: Hit, main: bool, can: bool) {
-        let t = self.theme();
-        let held = can && self.pressed.as_ref() == Some(&hit);
-        let over = can && self.hovered(r);
-        let fill = if main { if held { t.accent.toward(Ink::hex(0), 0.2) } else if over { t.accent.toward(Ink::hex(0xFFFFFF), 0.10) } else { t.accent } } else { t.button.alpha(t.button.3 * if held { 2.2 } else if over { 1.6 } else { 1.0 }) };
-        c.round(r, 6.0, if can { fill } else { t.button });
-        let ink = if !can { t.ink.alpha(0.35) } else if main { Ink(1.0, 1.0, 1.0, 1.0) } else { t.ink };
-        c.text(name, r, if main { HEAD } else { BODY }, ink, Align::Middle);
-        if can {
-            self.hits.push((r, hit));
-        }
-    }
-
-    fn paint_side(&mut self, c: &mut Canvas, world: &World, r: Rect, now: i64) {
-        let t = self.theme();
-        c.fill(r, t.side);
-        c.fill(rect(r.x, r.y, 1.0, r.h), t.line);
-        let (x, w) = (r.x + 16.0, r.w - 32.0);
-        let mut y = r.y + 16.0;
-        let part = |c: &mut Canvas, y: &mut f32, name: &str, text: &str, ink: Ink| {
-            c.text(name, rect(x, *y, w, 15.0), SMALL, t.dim, Align::Left);
-            *y += 17.0 + c.paragraph(text, x, *y + 16.0, w, BODY, ink) + 10.0;
-        };
-        if let Some(e) = self.event.and_then(|at| world.events.iter().find(|e| e.at == at)).cloned() {
-            y += c.paragraph(&e.title, x, y, w, TITLE, t.ink) + 6.0;
-            y += c.paragraph(&e.what, x, y, w, BODY, t.ink) + 14.0;
-            part(c, &mut y, "When", &capital(&words::when(e.at, now)), t.ink);
-            if !e.by.is_empty() {
-                part(c, &mut y, "Started by", &e.by, t.ink);
-            }
-            return;
-        }
-        let picked = self.picked.clone();
-        let Some(g) = picked.as_deref().and_then(|id| world.find(id)) else {
-            if picked.as_deref() == Some(SMALLS) {
-                y += c.paragraph("Small programs", x, y, w, TITLE, t.ink) + 6.0;
-                c.paragraph("Helpers of Windows, your devices and your apps. Alone they don\u{2019}t matter much. Click the triangle to see each one.", x, y, w, BODY, t.ink);
-                return;
-            }
-            y += c.paragraph("This PC", x, y, w, TITLE, t.ink) + 6.0;
-            y += c.paragraph("Click an app to see what it is, what started it and whether you can close it.", x, y, w, BODY, t.ink) + 14.0;
-            part(c, &mut y, "Memory", &format!("{} of {} in use", words::memory(world.total.saturating_sub(world.free)), words::memory(world.total)), t.ink);
-            part(c, &mut y, "Processor", &format!("{} in use", words::percent(world.cpu)), t.ink);
-            part(c, &mut y, "Programs running", &world.groups.iter().map(|g| g.members.len()).sum::<usize>().to_string(), t.ink);
-            self.paint_keep(c, rect(x, y, w, r.bottom() - y));
-            return;
-        };
-        let live = world.groups.iter().any(|n| n.id == g.id);
-        let g = g.clone();
-        self.tile(c, world, &g.id, &g.name, rect(x - 1.0, y, 38.0, 38.0));
-        c.text(&g.name, rect(x + 46.0, y + 1.0, w - 46.0, 21.0), TITLE, t.ink, Align::Left);
-        c.text(if live { &g.about } else { "Closed" }, rect(x + 46.0, y + 21.0, w - 46.0, 16.0), SMALL, t.dim, Align::Left);
-        y += 50.0;
-        y += c.paragraph(&g.what, x, y, w, BODY, t.ink) + 14.0;
-
-        let (memory, cpu) = match self.index(world) {
-            Some(i) => world.tracks.get(&g.id).map_or((0.0, 0.0), |t| (t.memory.get(i).copied().unwrap_or(0.0), t.cpu.get(i).copied().unwrap_or(0.0))),
-            None if live => (g.memory as f32, g.cpu),
-            None => (0.0, 0.0),
-        };
-        for (name, value) in [("Memory", words::memory(memory as u64)), ("Processor", words::percent(cpu)), ("Programs", g.members.len().to_string())] {
-            c.text(name, rect(x, y, w, 20.0), BODY, t.dim, Align::Left);
-            c.text(&value, rect(x, y, w, 20.0), BODY, t.ink, Align::Right);
-            c.fill(rect(x, y + 22.0, w, 1.0), t.line);
-            y += 26.0;
-        }
-        y += 8.0;
-        part(c, &mut y, "Started by", &g.by, t.ink);
-        let (word, ink) = match g.safe {
-            Safe::Yes => ("Yes.", t.good),
-            Safe::Careful => ("Yes, at a cost.", t.warn),
-            Safe::Never => ("No.", t.red),
-        };
-        c.text("Safe to close?", rect(x, y, w, 15.0), SMALL, t.dim, Align::Left);
-        c.text(word, rect(x, y + 16.0, w, 18.0), HEAD, ink, Align::Left);
-        y += 34.0 + c.paragraph(&g.why, x, y + 34.0, w, BODY, t.ink) + 12.0;
-
-        let can = self.closable(world).is_some_and(|c| c.id == g.id);
-        let foot = r.bottom() - 16.0 - 28.0;
-        // At the bottom, or below the text if there is not enough room.
-        let y_buttons = foot.max(y);
-        let half = (w - 8.0) / 2.0;
-        self.button(c, rect(x, y_buttons, half, 28.0), "Quit", Hit::Quit, false, can);
-        self.button(c, rect(x + half + 8.0, y_buttons, half, 28.0), "Force Quit\u{2026}", Hit::Force, false, can);
-        if let Some((id, text)) = self.note.clone()
-            && id == g.id
-        {
-            let tall = c.paragraph_height(&text, w, SMALL);
-            if y_buttons - tall - 8.0 >= y - 8.0 {
-                c.paragraph(&text, x, y_buttons - tall - 8.0, w, SMALL, t.dim);
-            }
-        }
-    }
-
-    /// The switch for watching on, where nothing else is shown.
-    fn paint_keep(&mut self, c: &mut Canvas, r: Rect) {
-        let t = self.theme();
-        let text = "Fills the graph while this window is closed and warns you when memory runs out. It uses very little.";
-        let tall = 26.0 + c.paragraph_height(text, r.w, SMALL);
-        let y = (r.bottom() - 16.0 - tall).max(r.y + 6.0);
-        c.fill(rect(r.x, y - 12.0, r.w, 1.0), t.line);
-        c.text("Keep watching", rect(r.x, y, r.w - 50.0, 20.0), HEAD, t.ink, Align::Left);
-        let switch = rect(r.right() - 36.0, y, 36.0, 20.0);
-        c.round(switch, 10.0, if self.keep { t.accent } else { t.ink.alpha(if self.dark { 0.25 } else { 0.18 }) });
-        c.circle(if self.keep { switch.right() - 10.0 } else { switch.x + 10.0 }, y + 10.0, 8.0, Ink(1.0, 1.0, 1.0, 1.0));
-        c.paragraph(text, r.x, y + 26.0, r.w, SMALL, t.dim);
-        self.hits.push((Rect { y: y - 4.0, h: 28.0, ..r }, Hit::Keep));
-    }
-
-    fn paint_question(&mut self, c: &mut Canvas, w: f32, h: f32) {
-        let t = self.theme();
-        let Some(q) = self.question.clone() else { return };
-        self.hits.push((rect(0.0, 0.0, w, h), Hit::Shade));
-        c.fill(rect(0.0, 0.0, w, h), Ink(0.0, 0.0, 0.0, if self.dark { 0.45 } else { 0.22 }));
-        let wide = 300.0;
-        let (title, text) = (c.paragraph_height(&q.title, wide - 40.0, HEAD), c.paragraph_height(&q.text, wide - 40.0, BODY));
-        let tall = 20.0 + title + 6.0 + text + 18.0 + 28.0 + 20.0;
-        let r = rect(((w - wide) / 2.0).round(), ((h - tall) * 0.4).round(), wide, tall);
-        for i in (1..=14).rev() {
-            let far = i as f32 * 1.5;
-            c.round(Rect { x: r.x - far, y: r.y - far + 6.0, w: r.w + 2.0 * far, h: r.h + 2.0 * far }, 12.0 + far, Ink(0.0, 0.0, 0.0, 0.016));
-        }
-        c.round(r, 12.0, if self.dark { Ink::hex(0x2F2F33) } else { Ink::hex(0xFFFFFF) });
-        c.outline(r, 12.0, 1.0, t.line);
-        let mut y = r.y + 20.0;
-        y += c.paragraph(&q.title, r.x + 20.0, y, wide - 40.0, HEAD, t.ink) + 6.0;
-        y += c.paragraph(&q.text, r.x + 20.0, y, wide - 40.0, BODY, t.ink) + 18.0;
-        let half = (wide - 48.0) / 2.0;
-        // The safe answer is the one that Return gives.
-        self.button(c, rect(r.x + 20.0, y, half, 28.0), q.yes, Hit::Yes, false, true);
-        self.button(c, rect(r.x + 28.0 + half, y, half, 28.0), "Cancel", Hit::No, true, true);
-    }
-
     // ---- answering ----
 
     pub fn hit(&self, x: f32, y: f32) -> Option<Hit> {
         let found = self.hits.iter().rev().find(|(r, _)| r.has(x, y)).map(|(_, h)| h.clone());
         // From the moment a question is asked only its answers count, even before it is drawn.
-        if self.question.is_some() && !matches!(found, Some(Hit::Yes | Hit::No)) {
+        let ready = self.asked.is_some() && self.asked_at.is_some_and(|at| at.elapsed() >= self.settle);
+        if self.question.is_some() && !(matches!(found, Some(Hit::No)) || matches!(found, Some(Hit::Yes)) && ready) {
             return Some(Hit::Shade);
         }
         found
@@ -1136,19 +532,13 @@ impl Ui {
 
     /// The moment under this place of the graph.
     fn moment(&self, world: &World, x: f32) -> Option<i64> {
-        let end = match self.past {
-            Some(_) => world.points.partition_point(|p| p.at <= self.held).saturating_sub(1),
-            None => world.points.len().checked_sub(1)?,
-        };
+        let (end, late) = self.edge(world);
         let step = self.graph.w / (self.span - 1) as f32;
-        let back = ((self.graph.right() - x) / step).round().max(0.0) as usize;
+        let back = ((self.graph.right() - x) / step + late).round().max(0.0) as usize;
         world.points.get(end.saturating_sub(back)).map(|p| p.at)
     }
 
     fn look_back(&mut self, world: &World, x: f32) {
-        if self.past.is_none() {
-            self.held = world.points.back().map_or(0, |p| p.at);
-        }
         if let Some(at) = self.moment(world, x.clamp(self.graph.x, self.graph.right() - 1.0)) {
             self.past = Some(at);
             self.event = None;
@@ -1195,9 +585,15 @@ impl Ui {
         self.pressed = None;
     }
 
-    /// The window goes out of sight. A question must not wait there for hours.
+    /// The window goes out of sight. A question must not wait there for hours. When it comes back
+    /// it begins afresh.
     pub fn hide(&mut self) {
-        self.question = None;
+        (self.question, self.asked) = (None, None);
+        (self.present, self.lag, self.rose, self.marked, self.told) = (0, 0, None, None, None);
+        self.springs.clear();
+        self.shares.clear();
+        self.places.clear();
+        (self.shapes, self.drawing) = (None, None);
         self.to_now();
         self.cancel();
         self.left();
@@ -1255,15 +651,32 @@ impl Ui {
                 self.keep = !self.keep;
                 return Some(Command::Keep(self.keep));
             }
+            Hit::Forget(key) => return Some(Command::Forget(key)),
+            Hit::Part(id) => {
+                if self.picked.as_deref() == Some(&id) && self.event.is_none() {
+                    self.picked = None;
+                } else if self.shown.iter().any(|l| l.id == id) {
+                    self.pick(id);
+                    self.reveal();
+                }
+            }
             Hit::Graph | Hit::Search | Hit::Row(_) | Hit::Shade => {}
         }
         None
     }
 
+    /// Picks an app and shows it now, whatever was shown before.
+    pub fn show_app(&mut self, id: &str) {
+        self.question = None;
+        self.search.clear();
+        self.to_now();
+        self.pick(id.to_string());
+        self.inspector = true;
+    }
+
     pub fn show_event(&mut self, world: &World, at: i64) {
-        if self.past.is_none() {
-            self.held = world.points.back().map_or(0, |p| p.at);
-        }
+        // The graph stays where it is, unless this happened after that.
+        self.present = if self.present == 0 { world.points.back().map_or(at, |p| p.at) } else { self.present.max(at) };
         // One that is further back than the graph shows: show more.
         let back = world.points.len() - world.index_at(at);
         if back > self.span {
@@ -1371,7 +784,10 @@ impl Ui {
                     let i = world.index_at(self.past.unwrap());
                     let to = if key == Key::Left { i.saturating_sub(1) } else { i + 1 };
                     match world.points.get(to) {
-                        Some(p) => self.past = Some(p.at),
+                        Some(p) => {
+                            self.past = Some(p.at);
+                            self.present = self.present.max(p.at);
+                        }
                         None => self.to_now(),
                     }
                     self.event = None;
@@ -1404,18 +820,19 @@ impl Ui {
             _ => 0,
         };
         self.pick(self.shown[rows[to]].id.clone());
-        // Keep it in sight.
-        let top: f32 = 6.0 + self.shown[..rows[to]].iter().map(|l| if l.part { PART } else { ROW }).sum::<f32>();
-        if top - 6.0 < self.scroll_to {
-            self.scroll_to = top - 6.0;
-        } else if top + ROW + 6.0 > self.scroll_to + self.list.h {
-            self.scroll_to = top + ROW + 6.0 - self.list.h;
-        }
+        self.reveal();
     }
 
-    /// Whether the graph glides by itself now.
-    pub fn glides(&self) -> bool {
-        self.motion && self.past.is_none()
+    /// Scrolls to what is picked.
+    fn reveal(&mut self) {
+        let Some(at) = self.shown.iter().position(|l| !l.part && self.picked.as_deref() == Some(&l.id)) else { return };
+        let top: f32 = 6.0 + self.shown[..at].iter().map(|l| if l.part { PART } else { ROW }).sum::<f32>();
+        if top - 6.0 < self.scroll_to {
+            self.scroll_to = top - 6.0;
+        } else if top + ROW + 30.0 > self.scroll_to + self.list.h {
+            // Not only just: the last lines fade out.
+            self.scroll_to = top + ROW + 30.0 - self.list.h;
+        }
     }
 
     /// How far the graph moves in a second, in units of the window: how often it must be drawn.
@@ -1483,7 +900,7 @@ mod tests {
         fn scaled(w: f32, h: f32, scale: f32) -> Try {
             let kit = Kit::new().unwrap();
             let (canvas, picture) = on_picture(&kit, (w * scale) as u32, (h * scale) as u32, 96.0 * scale).unwrap();
-            let mut t = Try { ui: Ui { motion: false, ..Default::default() }, world: demo::world(), canvas, picture, kit, size: (w, h), clock: 0.0 };
+            let mut t = Try { ui: Ui { motion: false, settle: Duration::ZERO, ..Default::default() }, world: demo::world(), canvas, picture, kit, size: (w, h), clock: 0.0 };
             t.paint();
             t
         }
@@ -1823,6 +1240,35 @@ mod tests {
     }
 
     #[test]
+    fn choices_are_shown_and_can_be_taken_back() {
+        for (w, h) in [(980.0, 720.0), (760.0, 440.0)] {
+            let mut t = Try::new(w, h);
+            t.ui.choices = (0..30).map(|i| (format!("busy:{i}"), format!("Something with a very long name {i}, when busy"), i % 2 == 0)).collect();
+            t.paint();
+            assert!(t.find(&Hit::Forget("busy:0".into())).is_none(), "nothing is watched, so nothing applies");
+            t.click(Hit::Keep);
+            let shown = |t: &Try| t.ui.hits.iter().filter(|(_, h)| matches!(h, Hit::Forget(_))).count();
+            if h > 700.0 {
+                assert!(shown(&t) > 3 && shown(&t) < 30);
+                assert_eq!(t.click(Hit::Forget("busy:0".into())), Some(Command::Forget("busy:0".into())));
+            }
+            // None of them lies on something else.
+            for (r, hit) in t.ui.hits.iter().filter(|(_, h)| matches!(h, Hit::Forget(_))) {
+                assert_eq!(t.ui.hit(r.x + 10.0, r.y + 10.0).as_ref(), Some(hit));
+            }
+        }
+    }
+
+    #[test]
+    fn a_message_can_show_an_app() {
+        let mut t = Try::new(980.0, 720.0);
+        t.ui.show_event(&t.world, demo::NOW - 60 * SECOND);
+        t.ui.show_app("work:29664");
+        t.paint();
+        assert_eq!((t.ui.picked.as_deref(), t.ui.past, t.ui.event), (Some("work:29664"), None, None));
+    }
+
+    #[test]
     fn the_bar_adds_up() {
         let mut t = Try::new(980.0, 720.0);
         for view in [View::Memory, View::Processor] {
@@ -1879,7 +1325,7 @@ mod tests {
             (a.max(b) + 0.05) / (a.min(b) + 0.05)
         };
         for (name, t) in [("light", &LIGHT), ("dark", &DARK)] {
-            for back in [t.window, t.side, over(t.field, t.side), over(t.button, t.window), over(t.hover, t.window)] {
+            for back in [t.window, t.card, t.sheet, over(t.field, t.card), over(t.button, t.card), over(t.hover, t.card)] {
                 for (what, ink) in [("ink", t.ink), ("dim", t.dim), ("warn", t.warn), ("good", t.good), ("red", t.red)] {
                     let c = contrast(ink, back);
                     assert!(c >= 4.5, "{name}: {what} has {c:.2} to 1 on {back:?}");
@@ -1907,12 +1353,267 @@ mod tests {
         }
     }
 
+    /// Between two whole pictures the window draws the graph alone. That must never show over a
+    /// question, which stands in front of it.
+    #[test]
+    fn the_graph_is_not_drawn_over_a_question() {
+        let mut t = Try::new(980.0, 720.0);
+        t.ui.motion = true;
+        t.click(row("offhand"));
+        t.ui.ask_force(&t.world);
+        assert!(t.ui.question.is_some());
+        while t.paint() {}
+        let asked = pixels(&t.picture, 980, 720);
+        if t.ui.glides() {
+            t.canvas.begin();
+            t.ui.paint_graph(&mut t.canvas, &t.world, demo::NOW + SECOND / 2);
+            t.canvas.end().unwrap();
+        }
+        let after = pixels(&t.picture, 980, 720);
+        let different = asked.chunks(4).zip(after.chunks(4)).filter(|(a, b)| a != b).count();
+        assert_eq!(different, 0, "the graph shows over the question");
+    }
+
+    /// The graph glides as a picture. That must look like the shapes themselves.
+    #[test]
+    fn the_picture_of_the_graph_looks_like_the_graph() {
+        Try::new(300.0, 300.0);
+        for (scale, span, dark) in [(1.0, 120, false), (1.25, 120, true), (1.5, 600, false), (2.0, 1800, true)] {
+            let (w, h) = ((980.0 * scale) as u32, (720.0 * scale) as u32);
+            let mut t = Try::scaled(980.0, 720.0, scale);
+            (t.ui.motion, t.ui.dark, t.ui.span) = (true, dark, span);
+            while t.paint() {}
+            let draw = |t: &mut Try, picture: bool, part: i64| {
+                if !picture {
+                    // Something that is on its way is drawn from its shapes.
+                    t.ui.lit.insert("nobody".into(), 0.5);
+                }
+                t.canvas.begin();
+                t.ui.paint_graph(&mut t.canvas, &t.world, demo::NOW + part);
+                t.canvas.end().unwrap();
+                assert!(t.ui.drawing.is_some());
+                t.ui.lit.remove("nobody");
+                pixels(&t.picture, w, h)
+            };
+            for part in [0, SECOND / 3, SECOND - 1] {
+                let (a, b) = (draw(&mut t, true, part), draw(&mut t, false, part));
+                let far = a.iter().zip(&b).map(|(x, y)| x.abs_diff(*y) as u64).sum::<u64>() as f64 / (t.ui.graph.w * t.ui.graph.h * scale * scale * 3.0) as f64;
+                assert!(far < 2.0, "{far:.2} of 255 away on average at {scale}, {span}, {part}");
+            }
+        }
+    }
+
+    /// While a question is open the graph waits. Then it catches up, and never jumps back.
+    #[test]
+    fn the_graph_waits_behind_a_question_and_catches_up() {
+        let mut t = Try::new(980.0, 720.0);
+        t.ui.motion = true;
+        t.click(row("offhand"));
+        while t.paint() {}
+        let mut now = demo::NOW;
+        let paint = |t: &mut Try, now: i64| {
+            t.clock += 0.016;
+            t.canvas.begin();
+            t.ui.paint(&mut t.canvas, &t.world, 980.0, 720.0, t.clock, now);
+            t.canvas.end().unwrap();
+            t.ui.present
+        };
+        let still = paint(&mut t, now);
+        t.ui.ask_force(&t.world);
+        for _ in 0..60 {
+            now += SECOND / 12;
+            assert_eq!(paint(&mut t, now), still, "it moved behind the question");
+        }
+        t.ui.key(&t.world, Key::Escape);
+        let (mut last, mut pictures) = (still, 0);
+        while t.ui.present != now {
+            now += SECOND / 60;
+            let present = paint(&mut t, now);
+            assert!(present >= last && present <= now);
+            (last, pictures) = (present, pictures + 1);
+            assert!(pictures < 120, "it never catches up");
+        }
+        assert!(pictures > 5, "it jumped");
+        assert!(t.ui.glides() && t.ui.asked.is_none());
+    }
+
+    /// Turned around halfway, nothing jumps: not the mark, not the question.
+    #[test]
+    fn what_moves_never_jumps() {
+        let mut t = Try::new(980.0, 720.0);
+        t.ui.motion = true;
+        while t.paint() {}
+        let mut last: HashMap<String, f32> = HashMap::new();
+        for i in 0..240 {
+            match i % 24 {
+                0 => drop(t.ui.key(&t.world, if i % 48 == 0 { Key::Down } else { Key::Up })),
+                3 => drop(t.ui.key(&t.world, Key::Info)),
+                5 => drop(t.ui.ask_force(&t.world)),
+                9 => drop(t.ui.key(&t.world, Key::Escape)),
+                _ => {}
+            }
+            t.clock -= 0.034;
+            t.paint();
+            for key in ["side", "sheet"] {
+                let at = t.ui.springs.get(key).map_or(0.0, |s| s.at());
+                let was = last.insert(key.into(), at).unwrap_or(at);
+                assert!((at - was).abs() < 0.35, "{key} jumped from {was} to {at}");
+                assert!((-0.2..1.2).contains(&at), "{key} is at {at}");
+            }
+        }
+    }
+
+    /// A second click right after the first was meant for the list, not for the question that came
+    /// up between them.
+    #[test]
+    fn a_question_cannot_be_answered_with_yes_at_once() {
+        let mut t = Try::new(980.0, 720.0);
+        (t.ui.motion, t.ui.settle) = (true, Duration::from_millis(80));
+        t.click(row("offhand"));
+        t.ui.ask_force(&t.world);
+        t.paint();
+        let (r, _) = *t.ui.hits.iter().find(|(_, h)| *h == Hit::Yes).unwrap();
+        let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+        t.ui.press(&t.world, x, y);
+        assert_eq!(t.ui.release(&t.world, x, y), None);
+        assert!(t.ui.question.is_some(), "it still asks");
+        // Pressed too early and let go later doesn't count either.
+        t.ui.press(&t.world, x, y);
+        std::thread::sleep(Duration::from_millis(90));
+        assert_eq!(t.ui.release(&t.world, x, y), None);
+        t.ui.press(&t.world, x, y);
+        assert!(matches!(t.ui.release(&t.world, x, y), Some(Command::End(id, _)) if id == "offhand"));
+        // The second click of a double click doesn't go through what is still fading out.
+        t.paint();
+        t.ui.press(&t.world, 300.0, 440.0);
+        assert_eq!(t.ui.pressed, Some(Hit::Shade));
+        t.ui.cancel();
+        while t.paint() {}
+        t.ui.press(&t.world, 300.0, 440.0);
+        assert!(matches!(t.ui.pressed, Some(Hit::Row(_))));
+    }
+
+    /// The first seconds after the start: one point, then two, then three.
+    #[test]
+    fn a_short_past_is_drawn_too() {
+        for kept in [0, 1, 2, 3, 40] {
+            for (view, span) in [(View::Memory, 120), (View::Processor, 600), (View::Memory, 1800)] {
+                let mut t = Try::new(980.0, 720.0);
+                let gone = t.world.points.len() - kept;
+                t.world.points.drain(..gone);
+                t.world.tracks.values_mut().for_each(|t| {
+                    t.memory.drain(..gone);
+                    t.cpu.drain(..gone);
+                });
+                t.ui = Ui { view, span, settle: Duration::ZERO, ..Default::default() };
+                for picked in [None, Some("claude"), Some("windows"), Some("chatgpt")] {
+                    t.ui.picked = picked.map(String::from);
+                    t.paint();
+                    t.ui.moved(&t.world, 300.0, t.ui.graph.y + 40.0);
+                    t.paint();
+                    t.ui.press(&t.world, 300.0, t.ui.graph.y + 40.0);
+                    t.ui.release(&t.world, 300.0, t.ui.graph.y + 40.0);
+                    t.paint();
+                    t.ui.to_now();
+                    while t.paint() {}
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_clock_that_was_set_back_does_not_empty_the_graph() {
+        let mut t = Try::new(980.0, 720.0);
+        t.ui.motion = true;
+        while t.paint() {}
+        let back = demo::NOW - 3600 * SECOND;
+        let last = *t.world.points.back().unwrap();
+        t.world.points.push_back(crate::model::Point { at: back, ..last });
+        for t in t.world.tracks.values_mut() {
+            t.memory.push_back(1.0);
+            t.cpu.push_back(1.0);
+        }
+        t.canvas.begin();
+        t.ui.paint(&mut t.canvas, &t.world, 980.0, 720.0, t.clock + 0.05, back);
+        t.canvas.end().unwrap();
+        assert_eq!(t.ui.edge(&t.world).0, t.world.points.len() - 1);
+    }
+
+    #[test]
+    fn a_moment_that_is_no_longer_kept_is_let_go() {
+        let mut t = Try::new(980.0, 720.0);
+        t.ui.past = Some(t.world.points[3].at);
+        t.paint();
+        assert!(t.ui.past.is_some());
+        t.world.points.drain(..10);
+        t.world.tracks.values_mut().for_each(|t| {
+            t.memory.drain(..10);
+            t.cpu.drain(..10);
+        });
+        t.paint();
+        assert_eq!(t.ui.past, None);
+    }
+
+    /// The marked moment is always in sight, also the newest one, which waits outside otherwise.
+    #[test]
+    fn the_marked_moment_is_in_the_graph() {
+        let mut t = Try::new(980.0, 720.0);
+        t.ui.motion = true;
+        while t.paint() {}
+        let g = t.ui.graph;
+        t.ui.press(&t.world, g.right() - 2.0, g.y + 30.0);
+        t.ui.release(&t.world, g.right() - 2.0, g.y + 30.0);
+        for _ in 0..4 {
+            t.paint();
+            let Some(past) = t.ui.past else { break };
+            let ((end, late), i) = (t.ui.edge(&t.world), t.world.index_at(past));
+            let x = g.right() - (end as f32 - i as f32 - late) * g.w / (t.ui.span - 1) as f32;
+            assert!(x <= g.right() + 0.1 && x >= g.x, "it is at {x}, the graph ends at {}", g.right());
+            t.ui.key(&t.world, Key::Right);
+        }
+    }
+
+    /// The numbers of every second must not keep the whole window moving.
+    #[test]
+    fn small_changes_need_one_picture() {
+        let mut t = Try::new(980.0, 720.0);
+        t.ui.motion = true;
+        while t.paint() {}
+        t.world.cpu += 3.0;
+        assert!(!t.paint(), "a small change is shown at once");
+        t.world.cpu += 30.0;
+        assert!(t.paint(), "a large one is shown as a movement");
+    }
+
+    /// An app can be picked by its part of the bar, and by its name below it.
+    #[test]
+    fn the_bar_picks_too() {
+        let mut t = Try::new(980.0, 720.0);
+        t.click(Hit::Part("claude".into()));
+        assert_eq!(t.ui.picked.as_deref(), Some("claude"));
+        t.click(Hit::Part("claude".into()));
+        assert_eq!(t.ui.picked, None);
+        t.click(Hit::Part("windows".into()));
+        assert_eq!(t.ui.picked.as_deref(), Some("windows"));
+        let top = t.ui.places["windows"];
+        assert!(top + ROW <= t.ui.scroll_to + t.ui.list.h + 0.1, "it is out of sight");
+        // While something that happened is shown, the picked app comes back with one click.
+        t.ui.event = Some(t.world.events[0].at);
+        t.paint();
+        t.click(Hit::Part("windows".into()));
+        assert_eq!((t.ui.picked.as_deref(), t.ui.event), (Some("windows"), None));
+        // What stands for many apps is none.
+        t.ui.picked = None;
+        t.click(Hit::Part(REST.into()));
+        assert_eq!(t.ui.picked, None);
+    }
+
     /// Everything that is kept between pictures must give the same picture as starting afresh.
     #[test]
     fn what_is_kept_is_never_out_of_date() {
         let mut t = Try::new(980.0, 720.0);
         let events: Vec<i64> = t.world.events.iter().map(|e| e.at).collect();
-        let mut check = |t: &mut Try, what: &str| {
+        let check = |t: &mut Try, what: &str| {
             t.ui.left();
             t.paint();
             let kept = pixels(&t.picture, 980, 720);

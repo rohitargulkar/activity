@@ -1,4 +1,5 @@
 //! A pretend app for tests on the hidden desktop. "pretend.exe stubborn" doesn't close when asked, as an app that wants to save first.
+//! "burn" and "leak" have no window: one keeps a core busy, the other takes 20 MB more each second. Both end by themselves.
 #![windows_subsystem = "windows"]
 use windows::Win32::Foundation::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -22,6 +23,23 @@ unsafe extern "system" fn answer(window: HWND, message: u32, a: WPARAM, b: LPARA
 }
 
 fn main() {
+    let (wants, start) = (|what: &str| std::env::args().any(|a| a == what), std::time::Instant::now());
+    if wants("burn") {
+        let block = std::hint::black_box(vec![1u8; 90 << 20]);
+        while start.elapsed().as_secs() < 150 {
+            std::hint::black_box(&block);
+        }
+        return;
+    }
+    if wants("leak") {
+        let mut blocks = vec![vec![1u8; 500 << 20]];
+        for _ in 0..90 {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            blocks.push(vec![1u8; 20 << 20]);
+        }
+        std::hint::black_box(&blocks);
+        return;
+    }
     unsafe {
         let module = GetModuleHandleW(None).unwrap();
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(answer), hInstance: module.into(), lpszClassName: w!("Pretend"), ..Default::default() });

@@ -19,6 +19,16 @@ pub fn run(path: &str) -> windows::core::Result<()> {
     let mut world = crate::demo::world();
     let kit = crate::gfx::Kit::new()?;
     let (mut canvas, _picture) = crate::gfx::on_picture(&kit, 1250, 900, 120.0)?;
+    canvas.begin();
+    let card = crate::gfx::rect(10.0, 52.0, 688.0, 320.0);
+    let ink = crate::gfx::Ink(0.0, 0.0, 0.0, 0.5);
+    let points: Vec<(f32, f32)> = (0..=32).map(|i| (500.0 + i as f32 * 2.7, 400.0 + (i as f32).sin() * 8.0)).collect();
+    time("  a card's shadow", 50, &mut || { canvas.shadow(card, 14.0, 9.0, 0.05); canvas.finish() });
+    time("  a card", 50, &mut || { canvas.round(card, 14.0, ink); canvas.finish() });
+    time("  a card's edge", 50, &mut || { canvas.outline(card, 14.0, 1.0, ink); canvas.finish() });
+    time("  a small wave's area", 50, &mut || { let p = canvas.curve(&points, Some(420.0)).unwrap(); canvas.fill_path_shaded(&p, ink, ink.alpha(0.1), (390.0, 420.0)); canvas.finish() });
+    time("  a small wave's line", 50, &mut || { let p = canvas.curve(&points, None).unwrap(); canvas.stroke(&p, 1.6, ink); canvas.finish() });
+    canvas.end().unwrap();
     let mut ui = crate::ui::Ui::default();
     let now = crate::demo::NOW;
     let mut clock = 0.0;
@@ -32,7 +42,8 @@ pub fn run(path: &str) -> windows::core::Result<()> {
     time("whole picture", 60, &mut || paint(true, &mut ui, &world));
     time("graph only", 200, &mut || paint(false, &mut ui, &world));
     ui.span = 1800;
-    paint(true, &mut ui, &world);
+    // Until the graph has grown to its height: before that it is drawn from its shapes.
+    for _ in 0..40 { paint(true, &mut ui, &world); }
     time("graph only, 30 minutes", 200, &mut || paint(false, &mut ui, &world));
     time("whole picture, new numbers", 60, &mut || {
         for g in &mut world.groups { g.memory += 7 << 20; }

@@ -64,6 +64,8 @@ pub enum What {
     Opened,
     Closed,
     Flash,
+    /// Closed by Activity, because you said so.
+    Quit,
 }
 
 /// Something worth pointing at on the timeline.
@@ -94,7 +96,11 @@ pub struct World {
     before: HashMap<Key, i64>,
     before_all: (u64, u64),
     before_at: i64,
-    chats: HashMap<u32, Chat>,
+    pub chats: HashMap<u32, Chat>,
+    /// The number of what started each process.
+    pub parents: HashMap<Key, u32>,
+    /// When an app was last the one in front.
+    pub front: HashMap<String, i64>,
     low: bool,
     looks: u64,
     /// Apps seen lately: since when, the most memory they had, and when they were last there.
@@ -144,6 +150,7 @@ impl World {
         }
         self.before = all.iter().map(|p| (p.key(), p.cpu)).collect();
         self.before_at = now;
+        self.parents = all.iter().map(|p| (p.key(), p.parent)).collect();
 
         let numbers: HashMap<u32, &Process> = all.iter().map(|p| (p.pid, p)).collect();
         let old: HashMap<String, (f32, f32)> = self.groups.iter().map(|g| (g.id.clone(), (g.steady_cpu, g.steady_memory))).collect();
@@ -169,6 +176,9 @@ impl World {
         }
         for g in &groups {
             self.gone.remove(&g.id);
+            if g.windows.iter().any(|w| w.front) {
+                self.front.insert(g.id.clone(), now);
+            }
         }
         self.groups = groups;
         self.remember(now);
@@ -305,6 +315,12 @@ impl World {
         self.chats.get(&key.0).filter(|c| c.created == key.1 && !c.name.is_empty())
     }
 
+    /// The chat that a group of work is for, if it is open.
+    pub fn chat_of_work(&self, id: &str) -> Option<&Chat> {
+        let (pid, created) = id.strip_prefix("work:")?.split_once(':')?;
+        self.chats.get(&pid.parse().ok()?).filter(|c| created.parse() == Ok(c.created))
+    }
+
     fn describe_work(&self, chat: Key, group: &mut Group) {
         let has = |names: &[&str]| group.members.iter().any(|m| names.contains(&m.exe.to_lowercase().as_str()));
         let builds = group.members.iter().filter(|m| m.exe.eq_ignore_ascii_case("rustc.exe")).count();
@@ -411,6 +427,7 @@ impl World {
             self.tracks.retain(|id, track| live.contains(id) || track.memory.iter().any(|m| *m > 0.0));
             let tracks = &self.tracks;
             self.gone.retain(|id, _| tracks.contains_key(id));
+            self.front.retain(|id, _| tracks.contains_key(id));
         }
         if let Some(from) = self.points.front().map(|p| p.at) {
             self.events.retain(|e| e.at >= from);
@@ -572,7 +589,7 @@ mod tests {
     #[test]
     fn a_mark_finds_the_chat_when_the_starter_is_gone() {
         let (mut w, mut all) = world();
-        w.chats.insert(29664, Chat { name: "Build it".into(), session: "abc".into(), busy: true, created: 30 });
+        w.chats.insert(29664, Chat { name: "Build it".into(), session: "abc".into(), busy: true, created: 30, waiting: None });
         let orphan = |pid: u32| Process { pid, parent: 88888, exe: "rustc.exe".into(), created: 500, private: 1 << 30, ..Default::default() };
         all.extend([orphan(901), orphan(902), orphan(903)]);
         let first = |mark: Option<&str>| First { mark: mark.map(String::from), ..Default::default() };

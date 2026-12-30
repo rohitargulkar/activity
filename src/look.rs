@@ -25,6 +25,24 @@ pub struct Chat {
     pub busy: bool,
     /// When its process started: with its number, this names one chat for good.
     pub created: i64,
+    /// Since when it does nothing, if the Claude app opened it and it says so itself.
+    pub waiting: Option<i64>,
+}
+
+/// What a chat says about itself now, in the small file that Claude keeps about it.
+pub fn chat(pid: u32, created: i64) -> Option<Chat> {
+    let home = std::env::var_os("USERPROFILE")?;
+    let json = std::fs::read_to_string(Path::new(&home).join(".claude").join("sessions").join(format!("{pid}.json"))).ok()?;
+    Some(read_chat(&json, created))
+}
+
+fn read_chat(json: &str, created: i64) -> Chat {
+    let text = |key: &str| words::json_text(json, key).unwrap_or_default();
+    let status = text("status");
+    // The file counts milliseconds since 1970, Windows since 1601.
+    let since = words::json_number(json, "statusUpdatedAt").map(|ms| ms * 10_000 + 116_444_736_000_000_000);
+    let waiting = since.filter(|_| status == "idle" && text("entrypoint") == "claude-desktop");
+    Chat { name: text("name"), session: text("sessionId"), busy: status == "busy", created, waiting }
 }
 
 #[derive(Default)]
@@ -75,16 +93,7 @@ impl Looker {
 
     /// The names of the open chats and which are working, from the small files Claude keeps about them.
     fn chats(&self, all: &[Process]) -> HashMap<u32, Chat> {
-        let Some(home) = std::env::var_os("USERPROFILE") else { return HashMap::new() };
-        let folder = Path::new(&home).join(".claude").join("sessions");
-        all.iter()
-            .filter(|p| self.seen.get(&p.key()) == Some(&true))
-            .filter_map(|p| {
-                let json = std::fs::read_to_string(folder.join(format!("{}.json", p.pid))).ok()?;
-                let text = |key: &str| words::json_text(&json, key).unwrap_or_default();
-                Some((p.pid, Chat { name: text("name"), session: text("sessionId"), busy: text("status") == "busy", created: p.created }))
-            })
-            .collect()
+        all.iter().filter(|p| self.seen.get(&p.key()) == Some(&true)).filter_map(|p| Some((p.pid, chat(p.pid, p.created)?))).collect()
     }
 }
 
@@ -98,4 +107,22 @@ fn has_chat_above(p: &Process, numbers: &HashMap<u32, &Process>) -> bool {
         at = parent;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_chat_says_whether_it_waits() {
+        let file = |status: &str, from: &str| format!(r#"{{"pid":5,"sessionId":"abc","entrypoint":"{from}","name":"Plan","updatedAt":1,"status":"{status}","statusUpdatedAt":1798591190855}}"#);
+        let c = read_chat(&file("idle", "claude-desktop"), 7);
+        assert_eq!((c.name.as_str(), c.session.as_str(), c.busy, c.created), ("Plan", "abc", false, 7));
+        let since = words::local(c.waiting.unwrap());
+        assert_eq!((since.wYear, since.wMonth), (2026, 12));
+        assert_eq!(read_chat(&file("busy", "claude-desktop"), 7).waiting, None);
+        assert_eq!(read_chat(&file("something new", "claude-desktop"), 7).waiting, None, "only what is sure");
+        assert_eq!(read_chat(&file("idle", "cli"), 7).waiting, None, "not one in a terminal");
+        assert_eq!(read_chat("{}", 7).waiting, None);
+    }
 }

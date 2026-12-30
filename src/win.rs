@@ -19,6 +19,7 @@ use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::{QUNS_ACCEPTS_NOTIFICATIONS, SHQueryUserNotificationState};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, PCWSTR, Result, w};
 
@@ -27,7 +28,8 @@ use crate::kinds::Safe;
 use crate::model::{What, World};
 use crate::ui::{Command, Hit, Key, Ui, View};
 use crate::look::{Look, Looker};
-use crate::{close, keep, sample, words};
+use crate::waste::{self, Answer, Do, Guard, Waste, Why};
+use crate::{close, keep, message, sample, words};
 
 const CLASS: PCWSTR = w!("ActivityWindow");
 const SECOND: Duration = Duration::from_secs(1);
@@ -51,6 +53,8 @@ struct App {
     stale: bool,
     moving: bool,
     drawn: Instant,
+    /// When the mouse or the keyboard was last used in it.
+    touched: Instant,
     battery: bool,
     software: bool,
     tracking: bool,
@@ -61,6 +65,11 @@ struct App {
     picture: HICON,
     /// The newest warning given: which event, and when.
     warned: Option<(i64, Instant)>,
+    choices: keep::Choices,
+    guard: Guard,
+    /// What the small message on the screen asks about.
+    asking: Option<Waste>,
+    looks: u32,
     demo: bool,
     /// To the thread that looks, and back. `looking`: it hasn't answered yet.
     ask: Sender<()>,
@@ -84,7 +93,10 @@ pub fn run(software: bool, hidden: bool, demo: bool) -> Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         // Tests and the made-up PC run beside the one that is really in use, and never in its way.
-        let real = !demo && std::env::var_os("ACTIVITY_HOME").is_none();
+        let trial = std::env::var_os("ACTIVITY_HOME").is_some();
+        let real = !demo && !trial;
+        // Tests can't wait for hours.
+        let haste = std::env::var("ACTIVITY_HASTE").ok().filter(|_| trial).and_then(|h| h.parse().ok()).unwrap_or(1);
         let _one = if real { CreateMutexW(None, true, w!("Local\\rohit-activity")).ok() } else { None };
         if real && GetLastError() == ERROR_ALREADY_EXISTS {
             // It is open already: bring that one to the front.
@@ -124,9 +136,9 @@ pub fn run(software: bool, hidden: bool, demo: bool) -> Result<()> {
         });
         let now = Instant::now();
         let mut app = App {
-            window, kit: Kit::new()?, canvas: None, world, ui: Ui::default(), dpi, start: now, next_look: now, stale: true, moving: false, drawn: now, battery: sample::battery().0, software, tracking: false, asked: None, opened: Vec::new(), picture: class.hIcon, warned: None, demo, ask, seen, looking: false, spent: Default::default(),
+            window, kit: Kit::new()?, canvas: None, world, ui: Ui::default(), dpi, start: now, next_look: now, stale: true, moving: false, drawn: now, touched: now, battery: sample::battery().0, software, tracking: false, asked: None, opened: Vec::new(), picture: class.hIcon, warned: None, choices: if demo { Default::default() } else { keep::Choices::read() }, guard: Guard::new(haste), asking: None, looks: 0, demo, ask, seen, looking: false, spent: Default::default(),
         };
-        app.ui.keep = !demo && keep::wanted();
+        app.tell_choices();
         app.look_of_windows();
         dress(window, app.ui.dark);
         APP.with(|a| *a.borrow_mut() = Some(app));
@@ -138,6 +150,7 @@ pub fn run(software: bool, hidden: bool, demo: bool) -> Result<()> {
         let result = rhythm();
         let _ = windows::Win32::UI::Accessibility::UnhookWinEvent(hook);
         keep::unwarn(window);
+        message::hide();
         APP.with(|a| *a.borrow_mut() = None);
         result
     }
@@ -211,7 +224,7 @@ impl App {
         // Not more pictures than a screen shows. Nothing else holds this back: on a window that
         // is drawn without the graphics chip Windows doesn't wait for the screen.
         let whole = self.stale || self.moving;
-        let apart = if whole { Duration::from_millis(if self.battery { 32 } else { 15 }) } else { glide };
+        let apart = if whole { Duration::from_millis(if self.battery || self.world_moves() { 32 } else { 15 }) } else { glide };
         let since = self.drawn.elapsed();
         if since < apart {
             return (apart - since).min(until_look);
@@ -220,6 +233,11 @@ impl App {
             self.draw(whole);
         }
         (if self.moving { apart } else { glide }).min(until_look)
+    }
+
+    /// Nobody touches the window: what moves in it does so because the numbers changed.
+    fn world_moves(&self) -> bool {
+        self.touched.elapsed() > Duration::from_millis(1200)
     }
 
     fn count(&mut self, what: usize, since: Instant) {
@@ -262,6 +280,7 @@ impl App {
             }
         }
         self.warn();
+        self.watch();
         if let Some((id, since, name)) = self.asked.clone() {
             match self.world.groups.iter().find(|g| g.id == id) {
                 None => {
@@ -293,6 +312,134 @@ impl App {
         let text = top.map_or_else(|| title.clone(), |g| format!("{} left. {} uses {}. {}", words::memory(self.world.free), g.name, words::memory(g.memory), if g.id.starts_with("work:") { format!("{}.", g.about) } else { String::new() }));
         self.warned = Some((at, Instant::now()));
         keep::warn(self.window, self.picture, "Memory is almost full", text.trim());
+    }
+
+    /// Shows in the window what is chosen.
+    fn tell_choices(&mut self) {
+        self.ui.keep = self.choices.watch;
+        let named = |list: &[(String, String)], always| list.iter().map(|(k, n)| (k.clone(), n.clone(), always)).collect::<Vec<_>>();
+        self.ui.choices = [named(&self.choices.always, true), named(&self.choices.never, false)].concat();
+        self.stale = true;
+    }
+
+    /// Looks for waste now and then, and asks about it or closes it as was chosen.
+    fn watch(&mut self) {
+        self.looks += 1;
+        if self.demo || !self.choices.watch || self.asking.is_some() || message::is_open() || (self.guard.haste == 1 && self.looks % 10 != 0) {
+            return;
+        }
+        let mut found = waste::find(&self.world, &self.choices, self.guard.haste);
+        for w in found.iter_mut().filter(|w| w.why == Why::Left) {
+            w.keys.retain(|k| !waste::wanted_by_chat(&self.world, k.0));
+        }
+        found.retain(|w| w.why == Why::Builds || !w.keys.is_empty());
+        if std::env::var_os("ACTIVITY_HOME").is_some() {
+            // A test names the one thing it may touch. Without a name it may touch nothing.
+            let only = std::env::var("ACTIVITY_ONLY").unwrap_or_default().to_lowercase();
+            // What would have been asked about on this PC, for a test that only looks.
+            if let Some(tell) = std::env::var_os("ACTIVITY_TELL") {
+                let lines: String = found.iter().map(|w| format!("{} | {} | {} | {} programs\r\n", w.key, w.title, w.text, w.keys.len())).collect();
+                let _ = std::fs::OpenOptions::new().create(true).append(true).open(tell).and_then(|mut f| std::io::Write::write_all(&mut f, lines.as_bytes()));
+            }
+            found.retain(|w| !only.is_empty() && w.group.contains(&only));
+        }
+        if found.is_empty() {
+            return;
+        }
+        match self.guard.choose(found, &self.choices, self.someone_is_there(), sample::now()) {
+            Some(Do::Quit(w)) => drop(self.put_away(&w, true)),
+            Some(Do::Ask(w)) => {
+                let icon = self.world.find(&w.group).map(|g| g.icon.clone()).unwrap_or_default();
+                if message::show(self.window, &self.kit, message::question(&w, &icon), self.ui.dark, Duration::from_secs(25)) {
+                    self.asking = Some(w);
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// Whether a question would be seen, and not over a film, a game or a talk.
+    fn someone_is_there(&self) -> bool {
+        if std::env::var_os("ACTIVITY_HOME").is_some() {
+            return true;
+        }
+        unsafe {
+            let mut last = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+            let used = GetLastInputInfo(&mut last).as_bool() && windows::Win32::System::SystemInformation::GetTickCount().wrapping_sub(last.dwTime) < 60_000;
+            used && SHQueryUserNotificationState().is_ok_and(|s| s == QUNS_ACCEPTS_NOTIFICATIONS)
+        }
+    }
+
+    /// Closes what was found, after looking once more. Returns what came of it, in a title and a text.
+    fn put_away(&mut self, w: &Waste, unasked: bool) -> (String, String) {
+        let keys = waste::still(&self.world, w, self.guard.haste);
+        let now = sample::now();
+        // One that is quit unasked has its time already.
+        if !unasked {
+            self.guard.done(&w.key, self.choices.always.iter().any(|(k, _)| *k == w.key), now);
+        }
+        let Some(g) = self.world.groups.iter().find(|g| g.id == w.group).filter(|_| !keys.is_empty()) else {
+            return ("Nothing to close anymore".into(), if w.why == Why::Chats { "A chat went on working, or was closed already.".into() } else { "It has ended by itself.".into() });
+        };
+        let (name, by, windows) = (g.name.clone(), g.by.clone(), g.windows.clone());
+        let memory: u64 = g.members.iter().chain(self.world.groups.iter().filter(|o| o.id != g.id).flat_map(|o| &o.members)).filter(|m| keys.contains(&m.key)).map(|m| m.memory).sum();
+        if w.why != Why::Chats && !windows.is_empty() {
+            // It can still ask to save.
+            let asked = close::ask(&windows);
+            return if asked > 0 { (format!("Asked {name} to close"), "It may want to know about changes you haven\u{2019}t saved.".into()) } else { (format!("Couldn\u{2019}t close {name}"), "It didn\u{2019}t take the question.".into()) };
+        }
+        let wanted_gone = g.safe == Safe::Yes && waste::started_by_windows(g) && !self.choices.unwanted.contains(&g.id);
+        let result = close::end(&keys);
+        self.next_look = Instant::now() + Duration::from_millis(250);
+        self.stale = true;
+        if result.ended == 0 && result.refused > 0 {
+            self.guard.never(&w.key);
+            return (format!("{} couldn\u{2019}t be closed", if w.why == Why::Chats { "The chats" } else { name.as_str() }), "Windows didn\u{2019}t allow it. It may belong to an administrator.".into());
+        }
+        if wanted_gone {
+            self.choices.unwanted.push(w.group.clone());
+            self.choices.save();
+        }
+        let what = if w.why == Why::Chats { "Idle chats".to_string() } else if w.why == Why::Left { "Leftovers".to_string() } else { name };
+        let freed = format!("{} used {}.", if result.ended == 1 { "It" } else { "They" }, words::memory(memory));
+        self.world.add(crate::model::Event {
+            at: now, kind: What::Quit, short: format!("{what} quit"), title: format!("Activity quit {}", if w.why == Why::Chats { "idle chats" } else if w.why == Why::Left { "leftovers" } else { &what }),
+            what: format!("{freed} {}", if unasked { "You chose to always quit this. You can take that back where Keep watching is." } else { "You said so in the message." }), by,
+        });
+        let title = if w.why == Why::Chats || w.why == Why::Left { format!("{what} closed") } else { format!("Closed {what}") };
+        (title, freed)
+    }
+
+    /// Someone answered the small message, or nobody did. Returns whether to come to the front.
+    fn answered(&mut self, answer: Answer) -> bool {
+        let Some(w) = self.asking.take() else { return false };
+        match answer {
+            Answer::Gone => return false,
+            Answer::Yes if w.why == Why::Builds => {
+                self.ui.show_app(&w.group);
+                return true;
+            }
+            Answer::Ignore => {
+                if w.lasting {
+                    self.choices.choose(false, &w.key, &w.name);
+                    self.choices.save();
+                    self.tell_choices();
+                } else {
+                    self.guard.never(&w.key);
+                }
+                return false;
+            }
+            Answer::Always => {
+                self.choices.choose(true, &w.key, &w.name);
+                self.choices.save();
+                self.tell_choices();
+            }
+            Answer::Yes => {}
+        }
+        let (title, text) = self.put_away(&w, false);
+        let icon = self.world.find(&w.group).map(|g| g.icon.clone()).unwrap_or_default();
+        message::show(self.window, &self.kit, message::Message { title, text, icon, name: w.name, buttons: Vec::new() }, self.ui.dark, Duration::from_secs(4));
+        false
     }
 
     fn size(&self) -> (u32, u32) {
@@ -361,7 +508,7 @@ impl App {
         let (w, h) = self.size();
         let scale = self.dpi / 96.0;
         let Ok((mut canvas, picture)) = gfx::on_picture(&self.kit, w, h, self.dpi) else { return };
-        for _ in 0..12 {
+        for _ in 0..40 {
             canvas.begin();
             let more = self.ui.paint(&mut canvas, &self.world, w as f32 / scale, h as f32 / scale, self.start.elapsed().as_secs_f64(), sample::now());
             if canvas.end().is_err() || !more {
@@ -387,17 +534,30 @@ fn come(window: HWND) {
 /// with messages at once.
 fn carry_out(window: HWND, command: Option<Command>) {
     let Some(command) = command else { return };
-    if matches!(command, Command::Ask(_) | Command::End(..) | Command::Keep(_)) && with(|a| a.demo) != Some(false) {
+    if matches!(command, Command::Ask(_) | Command::End(..) | Command::Keep(_) | Command::Forget(_)) && with(|a| a.demo) != Some(false) {
         return;
     }
     unsafe {
         match command {
             Command::CloseWindow => drop(PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0))),
             Command::Keep(on) => {
-                let worked = keep::set(on);
                 with(|a| {
-                    a.ui.keep = on && worked;
-                    a.stale = true;
+                    a.choices.watch = on;
+                    if !keep::set(&a.choices) {
+                        a.choices.watch = false;
+                    }
+                    if !a.choices.watch {
+                        a.asking = None;
+                        message::hide();
+                    }
+                    a.tell_choices();
+                });
+            }
+            Command::Forget(key) => {
+                with(|a| {
+                    a.choices.forget(&key);
+                    a.choices.save();
+                    a.tell_choices();
                 });
             }
             Command::Minimize => drop(ShowWindow(window, SW_MINIMIZE)),
@@ -420,6 +580,11 @@ fn carry_out(window: HWND, command: Option<Command>) {
                     // The ones that started the others first, so they can't start them again.
                     keys.sort_by_key(|k| k.1);
                     let result = close::end(&keys);
+                    // If Windows starts it again, that is worth a question.
+                    if result.ended > 0 && !a.choices.unwanted.contains(&id) && a.world.groups.iter().any(|g| g.id == id && g.safe == Safe::Yes && waste::started_by_windows(g)) {
+                        a.choices.unwanted.push(id.clone());
+                        a.choices.save();
+                    }
                     let text = match result.refused {
                         0 => format!("Ended {}.", crate::words::count(result.ended, "program")),
                         n => format!("Windows didn\u{2019}t allow it for {}. They may belong to an administrator.", crate::words::count(n, "program")),
@@ -484,6 +649,9 @@ fn down(key: VIRTUAL_KEY) -> bool {
 
 unsafe extern "system" fn answer(window: HWND, message: u32, wide: WPARAM, long: LPARAM) -> LRESULT {
     let done = LRESULT(0);
+    if matches!(message, WM_MOUSEFIRST..=WM_MOUSELAST | WM_KEYFIRST..=WM_KEYLAST | WM_SIZE | WM_SHOWWINDOW | WM_ACTIVATE) {
+        with(|a| a.touched = Instant::now());
+    }
     unsafe {
         match message {
             // The whole window is ours to draw: no title bar. Maximized, Windows makes it larger
@@ -692,6 +860,12 @@ unsafe extern "system" fn answer(window: HWND, message: u32, wide: WPARAM, long:
             }
             LOOKED => {
                 with(|a| a.looked());
+                return done;
+            }
+            message::ANSWERED => {
+                if with(|a| a.answered(Answer::from(wide.0))) == Some(true) {
+                    come(window);
+                }
                 return done;
             }
             COME => {
