@@ -6,7 +6,7 @@ A task manager for one PC, in Rust. It says in plain words what is using memory 
 - **Groups programs into apps**, with names that say what they are: "Rust build, for your chat “My website”" instead of eleven lines of `rustc.exe` and `bash.exe`. A chat's work is found by who started it or, when that has ended, by the mark Claude leaves in what it starts.
 - **One bar for all memory** (or the processor), split by app. Click a part of it, or its name below, to pick that app. The others step back in the bar and the graph while one is picked.
 - **A timeline of up to 30 minutes.** Click or drag on it to see what was using what at that moment. It marks when memory ran out, when big apps opened and closed, and windows that flashed.
-- **Says what each app is**, who started it and whether to close it. Quit asks the app nicely, so it can still ask to save. Force Quit asks you first. Windows and its antivirus can't be closed.
+- **Says what each app is**, who started it and whether to close it. A badge on its icon shows that at a glance: green is safe, yellow costs something, red is needed. Quit asks the app nicely, so it can still ask to save. Force Quit asks you first. Windows and its antivirus can't be closed.
 - **Keep watching** (off at first; the switch is at the bottom right when no app is picked): goes on after the window is closed, starts with Windows, warns when memory runs out, and asks about waste.
 - **Asks about waste** in a small message in the lower corner, with Ignore, Always Quit and Quit:
 

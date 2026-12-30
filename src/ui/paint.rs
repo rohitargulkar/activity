@@ -878,6 +878,12 @@ impl Ui {
             c.strokes(&points, 1.5, dim);
         }
         self.tile(c, world, &l.id, &l.name, rect(x + 17.0, middle - 15.0, 30.0, 30.0));
+        // On the corner of its icon: whether it can be closed. Nothing can be in the past.
+        if self.past.is_none() && let Some(g) = world.groups.iter().find(|g| g.id == l.id) {
+            let (bx, by) = (x + 43.5, middle + 10.5);
+            c.circle(bx, by, 7.0, t.card.toward(t.picked, look.marked));
+            self.paint_safe(c, bx, by, 5.5, g.safe);
+        }
         let text = rect(x + 54.0, place.y, (names - x - 64.0).max(0.0), place.h);
         c.text(&l.name, Rect { y: place.y + 5.0, h: 17.0, ..text }, BODY, ink, Align::Left);
         c.text(&l.about, Rect { y: place.y + 21.0, h: 15.0, ..text }, SMALL, dim, Align::Left);
@@ -916,6 +922,27 @@ impl Ui {
         }
         if let Some(line) = c.curve(&points, None) {
             c.stroke(&line, 1.6, ink);
+        }
+    }
+
+    /// Whether something can be closed: green, yellow or red. Each has a sign of its own, so the
+    /// colour isn't the only way to tell them apart.
+    fn paint_safe(&self, c: &Canvas, x: f32, y: f32, radius: f32, safe: Safe) {
+        let u = radius / 8.0;
+        let bold = (1.7 * u).max(1.15);
+        let (ink, sign) = match safe {
+            Safe::Yes => (Ink::hex(0x2FB350), WHITE),
+            Safe::Careful => (Ink::hex(0xFFC71F), Ink::hex(0x3A2A00)),
+            Safe::Never => (Ink::hex(0xEC4438), WHITE),
+        };
+        c.circle(x, y, radius, ink);
+        match safe {
+            Safe::Yes => c.strokes(&[(x - 3.4 * u, y + 0.3 * u), (x - 0.9 * u, y + 2.8 * u), (x + 3.6 * u, y - 2.6 * u)], bold, sign),
+            Safe::Careful => {
+                c.strokes(&[(x, y - 3.8 * u), (x, y + 0.8 * u)], bold, sign);
+                c.circle(x, y + 3.8 * u, 0.65 * bold, sign);
+            }
+            Safe::Never => c.strokes(&[(x - 3.4 * u, y), (x + 3.4 * u, y)], bold, sign),
         }
     }
 
@@ -1035,7 +1062,13 @@ impl Ui {
                 c.text(&under, rect(middle - half / 2.0, y + 103.0, half, 15.0), SMALL, t.dim, Align::Middle);
             }
             y += 134.0;
-            y += c.paragraph("Click an app to see what it is, what started it and whether you can close it.", x, y, w, BODY, t.dim) + 14.0;
+            y += c.paragraph("Click an app to see what it is and what started it. Its badge says whether you can close it:", x, y, w, BODY, t.dim) + 8.0;
+            for (safe, says) in [(Safe::Yes, "Safe to close"), (Safe::Careful, "You can, but something stops or is lost"), (Safe::Never, "Leave it running")] {
+                self.paint_safe(c, x + 6.0, y + 9.0, 5.5, safe);
+                c.text(says, rect(x + 20.0, y, w - 20.0, 18.0), SMALL, t.ink, Align::Left);
+                y += 20.0;
+            }
+            y += 12.0;
             self.paint_keep(c, rect(x, y, w, r.bottom() - y));
             return;
         };
@@ -1086,21 +1119,7 @@ impl Ui {
         };
         c.text("Safe to close?", rect(x, y, w, 15.0), SMALL, t.dim, Align::Left);
         y += 18.0;
-        // A sign beside the word, so the colour isn't the only one.
-        let (sx, sy) = (x + 8.0, y + 9.0);
-        c.circle(sx, sy, 8.0, ink);
-        let sign = if self.dark { Ink::hex(0x1C1C20) } else { WHITE };
-        match g.safe {
-            Safe::Yes => c.strokes(&[(sx - 3.4, sy + 0.3), (sx - 0.9, sy + 2.8), (sx + 3.6, sy - 2.6)], 1.7, sign),
-            Safe::Careful => {
-                c.strokes(&[(sx, sy - 3.8), (sx, sy + 0.8)], 1.8, sign);
-                c.circle(sx, sy + 3.8, 1.1, sign);
-            }
-            Safe::Never => {
-                c.strokes(&[(sx - 2.7, sy - 2.7), (sx + 2.7, sy + 2.7)], 1.7, sign);
-                c.strokes(&[(sx + 2.7, sy - 2.7), (sx - 2.7, sy + 2.7)], 1.7, sign);
-            }
-        }
+        self.paint_safe(c, x + 8.0, y + 9.0, 8.0, g.safe);
         c.text(word, rect(x + 22.0, y, w - 22.0, 18.0), HEAD, ink, Align::Left);
         y += 23.0 + c.paragraph(&g.why, x, y + 23.0, w, BODY, t.ink) + 12.0;
 
