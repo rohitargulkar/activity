@@ -2,6 +2,21 @@
 
 A task manager for one PC, in Rust. It says in plain words what is using memory and the processor, what started it, and whether it is safe to close. The look follows Apple's Human Interface Guidelines, like Macbar.
 
+## Install (Windows 11)
+You need Git, [Rust](https://rustup.rs) and the Visual Studio C++ Build Tools. In PowerShell:
+```powershell
+winget install Git.Git Rustlang.Rustup
+winget install Microsoft.VisualStudio.2022.BuildTools --override "--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+```
+Open a new PowerShell window, then:
+```powershell
+git clone https://github.com/rohitargulkar/activity
+cd activity
+cargo build --release
+powershell -ExecutionPolicy Bypass -File install.ps1
+```
+Open **Activity** from the Start menu.
+
 ## What it does
 - **Groups programs into apps**, with names that say what they are: "Rust build, for your chat “My website”" instead of eleven lines of `rustc.exe` and `bash.exe`. A chat's work is found by who started it or, when that has ended, by the mark Claude leaves in what it starts.
 - **One bar for all memory** (or the processor), split by app.
